@@ -76,7 +76,6 @@ export default function Footer() {
               Quick Links
             </h4>
             <ul className="space-y-4 text-sm text-text-base/60">
-              <li><Link to="/card" className="hover:text-primary transition-colors text-primary font-semibold">Digital Visiting Cards</Link></li>
               <li><Link to="/brochures" className="hover:text-primary transition-colors">Brochures</Link></li>
               <li><Link to="/profiles" className="hover:text-primary transition-colors">Profiles</Link></li>
               <li><a href="/#about" className="hover:text-primary transition-colors">About Us</a></li>

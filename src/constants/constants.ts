@@ -66,50 +66,127 @@ export const SERVICES = [
   }
 ];
 
-export const PORTFOLIO = [
+export interface PortfolioItem {
+  id: number;
+  title: string;
+  tags: string[];
+  category: string;
+  image: string;
+  description: string;
+  appUrl?: string;
+  isLiveApp?: boolean;
+}
+
+export interface LiveAppItem {
+  id: string;
+  title: string;
+  category: string;
+  url: string;
+  description: string;
+  badge: string;
+  tags: string[];
+  accent: string;
+}
+
+export const LIVE_EARTH_ENGINE_APPS: LiveAppItem[] = [
+  {
+    id: 'flash-flood-risk-system',
+    title: 'Flash Flood Risk System',
+    category: 'Flood & Disaster Intelligence',
+    url: 'https://spatiocoretech.projects.earthengine.app/view/flash-flood-risk-system',
+    description: 'Cloud-native Earth Engine intelligence platform delivering automated flash flood inundation delineation, hydrodynamic run-off risk zones, and vulnerable asset analytics.',
+    badge: 'LIVE GEE APP',
+    tags: ['Sentinel-1 SAR', 'Hydrodynamics', 'Basin Run-Off'],
+    accent: '#00c9a7'
+  },
+  {
+    id: 'pakistan-forest-system',
+    title: 'Pakistan Forest System',
+    category: 'Forestry & Environmental Monitoring',
+    url: 'https://spatiocoretech.projects.earthengine.app/view/pakistan-forest-system',
+    description: 'Autonomous Earth Engine analytical platform monitoring Pakistan-wide forest canopy density, temporal biomass shifts, protected reserves, and deforestation alerts.',
+    badge: 'LIVE GEE APP',
+    tags: ['Multispectral LULC', 'Canopy Density', 'Deforestation Alerts'],
+    accent: '#10b981'
+  },
+  {
+    id: 'sea-level-rise-slr-hazard-intelligence-system',
+    title: 'Sea Level Rise (SLR) Hazard Intelligence System',
+    category: 'Coastal & Climate Hazard',
+    url: 'https://spatiocoretech.projects.earthengine.app/view/sea-level-rise-slr-hazard-intelligence-system',
+    description: 'High-resolution coastal vulnerability and hydrodynamic hazard platform simulating multi-decadal sea level rise, tidal harmonics, and shoreline infrastructure exposure.',
+    badge: 'LIVE GEE APP',
+    tags: ['Tidal Models', 'Digital Elevation', 'Coastal Vulnerability'],
+    accent: '#1a73e8'
+  }
+];
+
+export const PORTFOLIO: PortfolioItem[] = [
   { 
     id: 1, 
-    title: '01 — Flood Hazard Mapping, Indus Basin', 
-    tags: ['SAR', 'GEE', 'ArcGIS'], 
+    title: '01 — Flash Flood Risk System', 
+    tags: ['GEE App', 'SAR', 'Hydrology'], 
     category: 'Flood Mapping', 
     image: 'https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTRX8KmMxu5ULcLdE2QzMVox_zhOxBz1WLKeg&s',
-    description: 'Multi-temporal SAR analysis to map inundation extents with cloud-penetrating precision. Output included flood depth estimates and at-risk population layers.'
+    description: 'Interactive Google Earth Engine application for real-time and multi-temporal flash flood risk assessment, hydrodynamic inundation mapping, and vulnerable infrastructure identification.',
+    appUrl: 'https://spatiocoretech.projects.earthengine.app/view/flash-flood-risk-system',
+    isLiveApp: true
   },
   { 
     id: 2, 
-    title: '02 — Mangrove Change Detection, Coastal Zone', 
+    title: '02 — Pakistan Forest System', 
+    tags: ['GEE App', 'Canopy Cover', 'LULC'], 
+    category: 'LULC', 
+    image: 'https://images.unsplash.com/photo-1448375240586-882707db888b?w=800&auto=format&fit=crop&q=80',
+    description: 'Cloud-based Earth Engine geospatial intelligence platform for Pakistan-wide forest canopy density monitoring, biomass index tracking, and deforestation risk alerting.',
+    appUrl: 'https://spatiocoretech.projects.earthengine.app/view/pakistan-forest-system',
+    isLiveApp: true
+  },
+  { 
+    id: 3, 
+    title: '03 — Sea Level Rise (SLR) Hazard Intelligence System', 
+    tags: ['GEE App', 'Coastal', 'SLR Model'], 
+    category: 'Mangrove', 
+    image: 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=800&auto=format&fit=crop&q=80',
+    description: 'Comprehensive coastal inundation and sea level rise vulnerability platform integrating high-resolution digital elevation models, tidal harmonics, and asset exposure mapping.',
+    appUrl: 'https://spatiocoretech.projects.earthengine.app/view/sea-level-rise-slr-hazard-intelligence-system',
+    isLiveApp: true
+  },
+  { 
+    id: 4, 
+    title: '04 — Mangrove Change Detection, Coastal Zone', 
     tags: ['LULC', 'ENVI', 'GEE'], 
     category: 'Mangrove', 
     image: 'https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRGk3PSbBZG2AHlfj1tKWioIghsa2TwTtWfww&s',
     description: 'Long-term mangrove monitoring using spectral indices and supervised classification to quantify ecosystem loss and flag priority restoration zones.'
   },
   { 
-    id: 3, 
-    title: '03 — Landslide Susceptibility Mapping', 
+    id: 5, 
+    title: '05 — Landslide Susceptibility Mapping', 
     tags: ['GIS', 'ArcGIS', 'QGIS'], 
     category: 'Geology', 
     image: 'https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQk6nKdKHw4Q9Lozgce-u8xetEei6vTSAk0vA&s',
     description: 'Weighted overlay and frequency ratio methods applied to slope, aspect, soil type, and land cover data to produce 5-class susceptibility maps.'
   },
   { 
-    id: 4, 
-    title: '04 — Disease Outbreak Risk Mapping', 
+    id: 6, 
+    title: '06 — Disease Outbreak Risk Mapping', 
     tags: ['Health GIS', 'ArcGIS', 'Python'], 
     category: 'Health GIS', 
     image: 'https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTDm0EwqNi7ampNMWOMFBoxskOjFTSQwyWRpg&s',
     description: 'Integrated spatial analysis of environmental determinants and population vulnerability to produce dengue risk hotspot maps for resource allocation.'
   },
   { 
-    id: 5, 
-    title: '05 — Urban LULC & Heat Island Analysis', 
+    id: 7, 
+    title: '07 — Urban LULC & Heat Island Analysis', 
     tags: ['Sentinel-2', 'LST', 'ENVI'], 
     category: 'LULC', 
     image: 'https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcT-Q372sa6r4LtQaUGO54DFVcKm4bbUdMRosQ&s',
     description: 'Supervised classification and NDVI/LST correlation analysis to quantify urban heat island intensity and inform green infrastructure planning.'
   },
   { 
-    id: 6, 
-    title: '06 — Groundwater Potential Zone Mapping', 
+    id: 8, 
+    title: '08 — Groundwater Potential Zone Mapping', 
     tags: ['Geology', 'GIS', 'QGIS'], 
     category: 'Geology', 
     image: 'https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQyj_EnJ_x2_pKFHlwbMpQI1RnntJoaATFYVg&s',
