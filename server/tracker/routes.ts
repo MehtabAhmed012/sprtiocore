@@ -45,8 +45,10 @@ import {
   normalizeEmail,
   sanitizeText,
   sanitizeUser,
+  sealSecretValue,
   signStatelessToken,
   timingSafeEqualString,
+  unsealSecretValue,
   verifyPassword,
   verifyStatelessToken,
   verifyTotpCode,
@@ -116,6 +118,7 @@ interface PendingAdminSetup {
 interface PendingTotpChallenge {
   userId: string;
   email: string;
+  sealedTotp?: string;
 }
 
 interface StatelessSessionPayload {
@@ -267,7 +270,8 @@ async function requireAuth(req: AuthenticatedRequest, res: MiniResponse, next: M
       if (!user && payload.role === 'admin') {
         const envAdmin = getEnvAdminCredentials();
         const envTotpSecret = getEnvAdminTotpSecret();
-        if (envAdmin && envTotpSecret && normalizeEmail(payload.email) === envAdmin.email) {
+        // Token HMAC signature proves both password and 2FA already succeeded on an instance
+        if (envAdmin && normalizeEmail(payload.email) === envAdmin.email) {
           user = await mutateDb((mutableDb) =>
             ensureEnvAdminUser(mutableDb, envAdmin, envTotpSecret, nowIso)
           );
@@ -757,12 +761,13 @@ export function createTrackerRouter(deps?: TrackerRouterDeps): MiniRouter {
       });
     }
 
-    // Issue stateless HMAC-signed 5-minute 2FA challenge token
+    // Issue stateless HMAC-signed 5-minute 2FA challenge token (TOTP secret AES-256-GCM sealed server-side)
     const signedChallenge = signStatelessToken(
       'admin_2fa',
       {
         userId: verifiedAdmin.id,
         email: verifiedAdmin.email,
+        sealedTotp: sealSecretValue(verifiedAdmin.totpSecret),
       },
       TRACKER_CONSTANTS.TOTP_CHALLENGE_TTL_MS
     );
@@ -809,18 +814,23 @@ export function createTrackerRouter(deps?: TrackerRouterDeps): MiniRouter {
         (u) => u.id === challenge.userId && u.role === 'admin' && u.active
       );
 
-      // Rehydrate env-managed admin seamlessly on serverless cold starts
+      // Rehydrate env-managed admin seamlessly on serverless cold starts using env or sealed TOTP secret
       if (
-        !adminUser &&
+        (!adminUser || !adminUser.totpEnabled || !adminUser.totpSecret) &&
         envAdmin &&
-        envTotpSecret &&
         normalizeEmail(challenge.email) === envAdmin.email
       ) {
-        adminUser = await ensureEnvAdminUser(db, envAdmin, envTotpSecret, nowIso);
+        const recoveredTotp = envTotpSecret || unsealSecretValue(challenge.sealedTotp);
+        if (recoveredTotp) {
+          adminUser = await ensureEnvAdminUser(db, envAdmin, recoveredTotp, nowIso);
+        }
       }
 
       if (!adminUser || !adminUser.totpEnabled || !adminUser.totpSecret) {
-        return { error: 'Admin authenticator configuration not found.', status: 401 as const };
+        return {
+          error: 'Admin authenticator configuration not found on this server instance. Please sign in again.',
+          status: 401 as const,
+        };
       }
 
       if (isRecoveryCode) {

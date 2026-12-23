@@ -92,6 +92,8 @@ export default function AdminTrackerPage() {
   const [emailLocked, setEmailLocked] = useState(false);
   const [storageMode, setStorageMode] = useState<'persistent' | 'ephemeral'>('persistent');
   const [hasPersistentSecret, setHasPersistentSecret] = useState(true);
+  const [envConfigured, setEnvConfigured] = useState(false);
+  const [envTotpConfigured, setEnvTotpConfigured] = useState(false);
 
   // Login / Setup forms
   const [setupName, setSetupName] = useState('');
@@ -217,6 +219,7 @@ export default function AdminTrackerPage() {
     let active = true;
     trackerFetch<{
       envConfigured: boolean;
+      envTotpConfigured?: boolean;
       adminEmail: string;
       emailLocked?: boolean;
       storageMode?: 'persistent' | 'ephemeral';
@@ -231,6 +234,8 @@ export default function AdminTrackerPage() {
         setTotpSetupRequired(res.totpSetupRequired);
         setAdminEmail(res.adminEmail || '');
         setEmailLocked(Boolean(res.emailLocked));
+        setEnvConfigured(Boolean(res.envConfigured));
+        setEnvTotpConfigured(Boolean(res.envTotpConfigured));
         if (res.storageMode) setStorageMode(res.storageMode);
         if (typeof res.hasPersistentSecret === 'boolean') {
           setHasPersistentSecret(res.hasPersistentSecret);
@@ -648,6 +653,7 @@ export default function AdminTrackerPage() {
     setPendingRecoveryCodes(null);
     setPendingSessionAfterCodes(null);
     setTotpCodeInput('');
+    setAuthError(null);
     if (oldToken) {
       try {
         await trackerFetch('/auth/logout', { method: 'POST', token: oldToken });
@@ -988,6 +994,12 @@ export default function AdminTrackerPage() {
                 <div className="font-mono text-xs sm:text-sm tracking-widest text-text-base break-all select-all">
                   {totpEnrollment.totpSecretFormatted}
                 </div>
+                {storageMode === 'ephemeral' && envConfigured && !envTotpConfigured && (
+                  <p className="text-[11px] text-amber-300/90 leading-relaxed pt-1 border-t border-black/10 dark:border-white/10">
+                    Optional tip: copy this setup key into your Vercel{' '}
+                    <span className="font-mono">TRACKER_ADMIN_TOTP_SECRET</span> environment variable (no spaces) so your Authenticator pairing stays permanently saved across cold starts.
+                  </p>
+                )}
               </div>
 
               <form onSubmit={handleConfirmTotpEnrollment} className="space-y-4">

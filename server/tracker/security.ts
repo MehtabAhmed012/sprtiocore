@@ -433,4 +433,36 @@ export function hasPersistentSigningSecret(): boolean {
   return Boolean((envSecret && envSecret.length >= 16) || process.env.TRACKER_ADMIN_PASSWORD?.trim());
 }
 
+function getSecretSealKey(): Buffer {
+  return crypto
+    .createHmac('sha256', getTokenSigningSecret())
+    .update('spatiocore-tracker-seal-key-v1')
+    .digest();
+}
 
+export function sealSecretValue(plaintext: string): string {
+  const key = getSecretSealKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf-8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+export function unsealSecretValue(sealed: unknown): string | null {
+  if (typeof sealed !== 'string') return null;
+  const parts = sealed.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const data = Buffer.from(parts[2], 'base64url');
+    if (iv.length !== 12 || tag.length !== 16 || data.length === 0) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getSecretSealKey(), iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+    return decrypted.toString('utf-8');
+  } catch {
+    return null;
+  }
+}

@@ -616,6 +616,34 @@ function hasPersistentSigningSecret() {
   const envSecret = process.env.TRACKER_SESSION_SECRET?.trim();
   return Boolean(envSecret && envSecret.length >= 16 || process.env.TRACKER_ADMIN_PASSWORD?.trim());
 }
+function getSecretSealKey() {
+  return crypto.createHmac("sha256", getTokenSigningSecret()).update("spatiocore-tracker-seal-key-v1").digest();
+}
+function sealSecretValue(plaintext) {
+  const key = getSecretSealKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf-8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+function unsealSecretValue(sealed) {
+  if (typeof sealed !== "string") return null;
+  const parts = sealed.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], "base64url");
+    const tag = Buffer.from(parts[1], "base64url");
+    const data = Buffer.from(parts[2], "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || data.length === 0) return null;
+    const decipher = crypto.createDecipheriv("aes-256-gcm", getSecretSealKey(), iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+    return decrypted.toString("utf-8");
+  } catch {
+    return null;
+  }
+}
 
 // server/tracker/store.ts
 import fs2 from "fs";
@@ -1036,7 +1064,7 @@ async function requireAuth(req, res, next) {
       if (!user && payload.role === "admin") {
         const envAdmin = getEnvAdminCredentials();
         const envTotpSecret = getEnvAdminTotpSecret();
-        if (envAdmin && envTotpSecret && normalizeEmail(payload.email) === envAdmin.email) {
+        if (envAdmin && normalizeEmail(payload.email) === envAdmin.email) {
           user = await mutateDb(
             (mutableDb) => ensureEnvAdminUser(mutableDb, envAdmin, envTotpSecret, nowIso)
           );
@@ -1406,7 +1434,8 @@ function createTrackerRouter(deps) {
       "admin_2fa",
       {
         userId: verifiedAdmin.id,
-        email: verifiedAdmin.email
+        email: verifiedAdmin.email,
+        sealedTotp: sealSecretValue(verifiedAdmin.totpSecret)
       },
       TRACKER_CONSTANTS.TOTP_CHALLENGE_TTL_MS
     );
@@ -1443,11 +1472,17 @@ function createTrackerRouter(deps) {
       let adminUser = db.users.find(
         (u) => u.id === challenge.userId && u.role === "admin" && u.active
       );
-      if (!adminUser && envAdmin && envTotpSecret && normalizeEmail(challenge.email) === envAdmin.email) {
-        adminUser = await ensureEnvAdminUser(db, envAdmin, envTotpSecret, nowIso);
+      if ((!adminUser || !adminUser.totpEnabled || !adminUser.totpSecret) && envAdmin && normalizeEmail(challenge.email) === envAdmin.email) {
+        const recoveredTotp = envTotpSecret || unsealSecretValue(challenge.sealedTotp);
+        if (recoveredTotp) {
+          adminUser = await ensureEnvAdminUser(db, envAdmin, recoveredTotp, nowIso);
+        }
       }
       if (!adminUser || !adminUser.totpEnabled || !adminUser.totpSecret) {
-        return { error: "Admin authenticator configuration not found.", status: 401 };
+        return {
+          error: "Admin authenticator configuration not found on this server instance. Please sign in again.",
+          status: 401
+        };
       }
       if (isRecoveryCode) {
         const candidateHash = hashRecoveryCode(rawCode);
