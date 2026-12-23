@@ -74,8 +74,8 @@ function getConfiguredAdminEmail(): string {
 
 function getEnvAdminCredentials(): { email: string; password: string } | null {
   const password = process.env.TRACKER_ADMIN_PASSWORD?.trim() || '';
-  if (!password) return null;
   const email = getConfiguredAdminEmail();
+  if (!password || !email) return null;
   return { email, password };
 }
 
@@ -361,17 +361,19 @@ export function createTrackerRouter(): express.Router {
 
   router.get('/auth/admin/status', (_req, res) => {
     const envAdmin = getEnvAdminCredentials();
-    const adminEmail = getConfiguredAdminEmail();
+    const configuredEmail = getConfiguredAdminEmail();
     const db = getDb();
-    const dbAdmin = db.users.find(
-      (u) => u.role === 'admin' && u.active && u.email === adminEmail
-    );
+    const dbAdmin = configuredEmail
+      ? db.users.find((u) => u.role === 'admin' && u.active && u.email === configuredEmail)
+      : db.users.find((u) => u.role === 'admin' && u.active);
+    const activeEmail = configuredEmail || dbAdmin?.email || '';
     const hasPassword = Boolean(envAdmin) || Boolean(dbAdmin?.passwordHash);
     const hasTotp = Boolean(dbAdmin?.totpEnabled && dbAdmin?.totpSecret);
 
     res.json({
       envConfigured: Boolean(envAdmin),
-      adminEmail,
+      adminEmail: activeEmail,
+      emailLocked: Boolean(configuredEmail || dbAdmin?.email),
       setupRequired: !hasPassword,
       totpSetupRequired: hasPassword && !hasTotp,
       serverTime: new Date().toISOString(),
@@ -394,7 +396,7 @@ export function createTrackerRouter(): express.Router {
       return res.status(429).json({ error: 'Too many setup attempts. Please wait and try again.' });
     }
 
-    const adminEmail = getConfiguredAdminEmail();
+    const configuredEmail = getConfiguredAdminEmail();
     const envAdmin = getEnvAdminCredentials();
     if (envAdmin) {
       return res.status(403).json({
@@ -402,14 +404,21 @@ export function createTrackerRouter(): express.Router {
       });
     }
 
-    const providedEmail = req.body?.email ? normalizeEmail(req.body.email) : adminEmail;
-    if (!timingSafeEqualString(providedEmail, adminEmail)) {
+    const providedEmail = normalizeEmail(req.body?.email || configuredEmail);
+    if (!isValidEmail(providedEmail)) {
       return res.status(400).json({
-        error: `Admin setup is restricted exclusively to ${adminEmail}.`,
+        error: 'Please enter a valid admin email address.',
       });
     }
 
-    const name = sanitizeText(req.body?.name, 80) || 'SpatioCore Admin';
+    if (configuredEmail && !timingSafeEqualString(providedEmail, configuredEmail)) {
+      return res.status(400).json({
+        error: `Admin setup is restricted exclusively to ${configuredEmail}.`,
+      });
+    }
+
+    const adminEmail = configuredEmail || providedEmail;
+    const name = sanitizeText(req.body?.name, 80) || 'Admin';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (name.length < 2) {
@@ -425,8 +434,8 @@ export function createTrackerRouter(): express.Router {
     }
 
     const db = getDb();
-    const existingAdmin = db.users.find((u) => u.role === 'admin' && u.email === adminEmail);
-    if (existingAdmin?.passwordHash && existingAdmin?.totpEnabled) {
+    const existingAdmin = db.users.find((u) => u.role === 'admin' && u.passwordHash && u.totpEnabled);
+    if (existingAdmin) {
       return res.status(409).json({
         error: 'Admin account is already set up with Authenticator 2FA. Please sign in instead.',
       });
@@ -563,8 +572,8 @@ export function createTrackerRouter(): express.Router {
   // Admin Login Step 1: verify email & password (NEVER grants session token without 2FA verification)
   router.post('/auth/admin/login', standardJson, async (req, res) => {
     prunePendingAuthMaps();
-    const adminEmail = getConfiguredAdminEmail();
-    const email = normalizeEmail(req.body?.email || adminEmail);
+    const configuredEmail = getConfiguredAdminEmail();
+    const email = normalizeEmail(req.body?.email || configuredEmail);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const rateKey = `admin-login:${getClientIp(req)}:${email}`;
 
@@ -576,9 +585,9 @@ export function createTrackerRouter(): express.Router {
       return res.status(400).json({ error: 'Valid email and password are required.' });
     }
 
-    if (!timingSafeEqualString(email, adminEmail)) {
+    if (configuredEmail && !timingSafeEqualString(email, configuredEmail)) {
       return res.status(401).json({
-        error: `Invalid admin credentials. Authorized admin email is ${adminEmail}.`,
+        error: `Invalid admin credentials. Authorized admin email is ${configuredEmail}.`,
       });
     }
 
@@ -601,7 +610,7 @@ export function createTrackerRouter(): express.Router {
           adminUser = {
             id: crypto.randomUUID(),
             email: envAdmin.email,
-            name: 'SpatioCore Admin',
+            name: 'Admin',
             department: 'Administration',
             jobTitle: 'System Administrator',
             role: 'admin',
@@ -628,7 +637,7 @@ export function createTrackerRouter(): express.Router {
       });
     } else {
       const db = getDb();
-      const candidate = db.users.find((u) => u.role === 'admin' && u.email === adminEmail && u.active);
+      const candidate = db.users.find((u) => u.role === 'admin' && u.email === email && u.active);
       if (!candidate) {
         return res.status(401).json({ error: 'Invalid admin email or password.' });
       }

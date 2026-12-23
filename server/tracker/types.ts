@@ -157,7 +157,7 @@ export const TRACKER_CONSTANTS = {
   MAX_SCREENSHOT_BYTES: 2_500_000, // 2.5 MB max compressed image
   MIN_PASSWORD_LENGTH: 8,
   MAX_PASSWORD_LENGTH: 128,
-  DEFAULT_ADMIN_EMAIL: 'spatiocoretech@outlook.com',
+  DEFAULT_ADMIN_EMAIL: '',
   TOTP_ISSUER: 'SpatioCore Tech',
   TOTP_PERIOD_SECONDS: 30,
   TOTP_DIGITS: 6,

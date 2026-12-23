@@ -88,10 +88,11 @@ export default function AdminTrackerPage() {
   const [checkingStatus, setCheckingStatus] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
   const [totpSetupRequired, setTotpSetupRequired] = useState(false);
-  const [adminEmail, setAdminEmail] = useState('spatiocoretech@outlook.com');
+  const [adminEmail, setAdminEmail] = useState('');
+  const [emailLocked, setEmailLocked] = useState(false);
 
   // Login / Setup forms
-  const [setupName, setSetupName] = useState('SpatioCore Admin');
+  const [setupName, setSetupName] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authConfirmPassword, setAuthConfirmPassword] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
@@ -215,6 +216,7 @@ export default function AdminTrackerPage() {
     trackerFetch<{
       envConfigured: boolean;
       adminEmail: string;
+      emailLocked?: boolean;
       setupRequired: boolean;
       totpSetupRequired: boolean;
       serverTime: string;
@@ -223,7 +225,8 @@ export default function AdminTrackerPage() {
         if (!active) return;
         setSetupRequired(res.setupRequired);
         setTotpSetupRequired(res.totpSetupRequired);
-        if (res.adminEmail) setAdminEmail(res.adminEmail);
+        setAdminEmail(res.adminEmail || '');
+        setEmailLocked(Boolean(res.emailLocked));
         syncServerTime(res.serverTime);
       })
       .catch((err) => {
@@ -361,8 +364,8 @@ export default function AdminTrackerPage() {
       }>('/auth/admin/setup-init', {
         method: 'POST',
         body: JSON.stringify({
-          name: setupName.trim() || 'SpatioCore Admin',
-          email: adminEmail,
+          name: setupName.trim() || 'Admin',
+          email: adminEmail.trim(),
           password: authPassword,
         }),
       });
@@ -1214,10 +1217,17 @@ export default function AdminTrackerPage() {
                   <Mail size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-primary" />
                   <input
                     type="email"
-                    readOnly
+                    required
+                    readOnly={emailLocked}
                     value={adminEmail}
+                    onChange={(e) => setAdminEmail(e.target.value)}
+                    placeholder="Enter admin email"
                     autoComplete="username"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-primary/5 border border-primary/25 text-sm font-mono text-text-base cursor-default focus:outline-none"
+                    className={`w-full pl-10 pr-4 py-2.5 rounded-xl border text-sm font-mono text-text-base focus:outline-none ${
+                      emailLocked
+                        ? 'bg-primary/5 border-primary/25 cursor-default'
+                        : 'bg-black/5 dark:bg-white/5 border-black/15 dark:border-white/15 focus:border-primary'
+                    }`}
                   />
                 </div>
               </div>
