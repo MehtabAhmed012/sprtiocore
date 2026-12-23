@@ -29,7 +29,6 @@ import {
 import TrackerShell from './TrackerShell';
 import ConsentModal from './ConsentModal';
 import { TRACKER_API_BASE, trackerFetch, TrackerApiError } from '../../lib/trackerApi';
-import { loginWithGoogle } from '../../lib/firebase';
 import {
   captureAndCompressScreenshot,
   detectTrackerBrowserSupport,
@@ -98,7 +97,6 @@ export default function EmployeeTrackerPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
-  const [googleLoading, setGoogleLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // UI & Action state
@@ -501,35 +499,6 @@ export default function EmployeeTrackerPage() {
       setLoginError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
       setLoginLoading(false);
-    }
-  };
-
-  const handleEmployeeGoogleLogin = async () => {
-    setLoginError(null);
-    setAutoStopNotice(null);
-    setFeedbackError(null);
-    setFeedbackInfo(null);
-    setGoogleLoading(true);
-    try {
-      const cred = await loginWithGoogle();
-      const idToken = await cred.user.getIdToken();
-      const res = await trackerFetch<{
-        token: string;
-        expiresAt: string;
-        dashboard: EmployeeDashboardDTO;
-      }>('/auth/employee/firebase', {
-        method: 'POST',
-        body: JSON.stringify({ idToken }),
-      });
-      setToken(res.token);
-      applyDashboard(res.dashboard);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      if (!msg.toLowerCase().includes('popup-closed-by-user')) {
-        setLoginError(msg);
-      }
-    } finally {
-      setGoogleLoading(false);
     }
   };
 
@@ -1027,33 +996,6 @@ export default function EmployeeTrackerPage() {
                 )}
               </button>
             </form>
-
-            <div className="space-y-3">
-              <div className="relative flex items-center justify-center">
-                <div className="w-full border-t border-black/10 dark:border-white/10" />
-                <span className="absolute bg-card-base px-2.5 font-mono text-[10px] uppercase tracking-widest text-text-muted">
-                  Or
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleEmployeeGoogleLogin()}
-                disabled={googleLoading || loginLoading}
-                className="w-full py-2.5 rounded-xl border border-black/15 dark:border-white/15 bg-black/5 dark:bg-white/5 hover:border-primary/45 text-text-base font-semibold text-xs uppercase tracking-wider disabled:opacity-50 transition-colors flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {googleLoading ? (
-                  <>
-                    <Loader2 size={14} className="animate-spin text-primary" />
-                    <span>Verifying Google Account…</span>
-                  </>
-                ) : (
-                  <>
-                    <ShieldCheck size={15} className="text-primary" />
-                    <span>Continue with Google (Firebase)</span>
-                  </>
-                )}
-              </button>
-            </div>
 
             <div className="pt-4 border-t border-black/10 dark:border-white/10 flex items-center justify-between text-[11px] font-mono text-text-muted">
               <span>{browserSupport.browserName}</span>

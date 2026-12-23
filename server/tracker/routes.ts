@@ -6,7 +6,6 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
-import path from 'path';
 import {
   TRACKER_CONSTANTS,
   type ActivityEvent,
@@ -38,7 +37,6 @@ import {
   sanitizeText,
   sanitizeUser,
   timingSafeEqualString,
-  verifyFirebaseIdToken,
   verifyPassword,
   verifyTotpCode,
 } from './security.ts';
@@ -79,39 +77,6 @@ function getEnvAdminCredentials(): { email: string; password: string } | null {
   if (!password) return null;
   const email = getConfiguredAdminEmail();
   return { email, password };
-}
-
-let cachedFirebaseProjectId: string | null | undefined;
-function getFirebaseProjectId(): string | null {
-  if (cachedFirebaseProjectId !== undefined) return cachedFirebaseProjectId;
-  const envId = process.env.FIREBASE_PROJECT_ID?.trim();
-  if (envId) {
-    cachedFirebaseProjectId = envId;
-    return cachedFirebaseProjectId;
-  }
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: string };
-      if (parsed.projectId && parsed.projectId !== 'remixed-project-id') {
-        cachedFirebaseProjectId = parsed.projectId.trim();
-        return cachedFirebaseProjectId;
-      }
-    }
-  } catch {
-    // Ignore config read error
-  }
-  cachedFirebaseProjectId = null;
-  return null;
-}
-
-function getAuthorizedFirebaseAdminEmails(): Set<string> {
-  const emails = new Set<string>([getConfiguredAdminEmail()]);
-  const fbOwner = normalizeEmail(
-    process.env.TRACKER_FIREBASE_ADMIN_EMAIL || 'mehtabahmed.isb@gmail.com'
-  );
-  if (fbOwner) emails.add(fbOwner);
-  return emails;
 }
 
 interface PendingAdminSetup {
@@ -342,8 +307,6 @@ export function createTrackerRouter(): express.Router {
   const allowedOrigins = new Set<string>([
     'https://www.spatiocoretech.com',
     'https://spatiocoretech.com',
-    'https://ais-pre-xarzqmasej2r65da232z4a-592444641243.asia-east1.run.app',
-    'https://ais-dev-xarzqmasej2r65da232z4a-592444641243.asia-east1.run.app',
   ]);
   const extraOrigins = (process.env.TRACKER_ALLOWED_ORIGINS || '')
     .split(',')
@@ -411,7 +374,6 @@ export function createTrackerRouter(): express.Router {
       adminEmail,
       setupRequired: !hasPassword,
       totpSetupRequired: hasPassword && !hasTotp,
-      firebaseEnabled: Boolean(getFirebaseProjectId()),
       serverTime: new Date().toISOString(),
     });
   });
@@ -856,181 +818,6 @@ export function createTrackerRouter(): express.Router {
 
     clearRateLimit(rateKey);
     return res.json(result);
-  });
-
-  // Firebase Google Sign-In for Admin (verifies RS256 ID token + email_verified; enforces 2FA if enabled)
-  router.post('/auth/admin/firebase', standardJson, async (req, res) => {
-    prunePendingAuthMaps();
-    const rateKey = `admin-fb-login:${getClientIp(req)}`;
-    if (!checkRateLimit(rateKey, 20, 15 * 60 * 1000)) {
-      return res.status(429).json({ error: 'Too many sign-in attempts. Please wait 15 minutes.' });
-    }
-
-    const projectId = getFirebaseProjectId();
-    if (!projectId) {
-      return res.status(503).json({ error: 'Firebase authentication is not configured on this server.' });
-    }
-
-    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
-    if (!idToken) {
-      return res.status(400).json({ error: 'Firebase ID token is required.' });
-    }
-
-    let identity;
-    try {
-      identity = await verifyFirebaseIdToken(idToken, projectId);
-    } catch (err) {
-      return res.status(401).json({
-        error: err instanceof Error ? err.message : 'Firebase authentication failed.',
-      });
-    }
-
-    if (!identity.emailVerified) {
-      return res.status(403).json({ error: 'Your Google email address must be verified to sign in.' });
-    }
-
-    const authorizedAdmins = getAuthorizedFirebaseAdminEmails();
-    if (!authorizedAdmins.has(identity.email)) {
-      return res.status(403).json({
-        error: `Google account ${identity.email} is not authorized for Tracker Admin access.`,
-      });
-    }
-
-    const now = new Date();
-    const nowIso = now.toISOString();
-
-    const outcome = await mutateDb((db) => {
-      let adminUser = db.users.find((u) => u.role === 'admin' && u.email === identity.email);
-      if (!adminUser) {
-        adminUser = {
-          id: crypto.randomUUID(),
-          email: identity.email,
-          name: identity.name || 'SpatioCore Admin',
-          department: 'Administration',
-          jobTitle: 'System Administrator',
-          role: 'admin',
-          passwordHash: '',
-          active: true,
-          consentAccepted: true,
-          consentAcceptedAt: nowIso,
-          consentVersion: db.settings.consentVersion,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-          lastLoginAt: nowIso,
-          totpEnabled: false,
-          totpSecret: null,
-          totpLastUsedStep: null,
-          recoveryCodeHashes: [],
-        };
-        db.users.push(adminUser);
-      } else if (!adminUser.active) {
-        return { error: 'This admin account has been deactivated.', status: 403 as const };
-      } else {
-        adminUser.lastLoginAt = nowIso;
-        adminUser.updatedAt = nowIso;
-      }
-
-      // If this admin account already has Authenticator 2FA enabled, never bypass it
-      if (adminUser.totpEnabled && adminUser.totpSecret) {
-        const rawChallengeToken = generateOpaqueToken();
-        const expiresAtMs = Date.now() + TRACKER_CONSTANTS.TOTP_CHALLENGE_TTL_MS;
-        pendingTotpChallenges.set(hashToken(rawChallengeToken), {
-          userId: adminUser.id,
-          email: adminUser.email,
-          expiresAtMs,
-          attempts: 0,
-        });
-        return {
-          status: 200 as const,
-          requiresTwoFactor: true,
-          challengeToken: rawChallengeToken,
-          adminEmail: adminUser.email,
-          expiresAt: new Date(expiresAtMs).toISOString(),
-        };
-      }
-
-      const session = createAuthSession(db, adminUser.id, 'admin', now);
-      return {
-        status: 200 as const,
-        token: session.token,
-        expiresAt: session.expiresAt,
-        user: sanitizeUser(adminUser),
-        serverTime: nowIso,
-      };
-    });
-
-    if ('error' in outcome) {
-      return res.status(outcome.status).json({ error: outcome.error });
-    }
-
-    clearRateLimit(rateKey);
-    return res.json(outcome);
-  });
-
-  // Firebase Google Sign-In for Employees (strictly matches existing admin-created active accounts)
-  router.post('/auth/employee/firebase', standardJson, async (req, res) => {
-    const rateKey = `emp-fb-login:${getClientIp(req)}`;
-    if (!checkRateLimit(rateKey, 20, 15 * 60 * 1000)) {
-      return res.status(429).json({ error: 'Too many sign-in attempts. Please wait 15 minutes.' });
-    }
-
-    const projectId = getFirebaseProjectId();
-    if (!projectId) {
-      return res.status(503).json({ error: 'Firebase authentication is not configured on this server.' });
-    }
-
-    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
-    if (!idToken) {
-      return res.status(400).json({ error: 'Firebase ID token is required.' });
-    }
-
-    let identity;
-    try {
-      identity = await verifyFirebaseIdToken(idToken, projectId);
-    } catch (err) {
-      return res.status(401).json({
-        error: err instanceof Error ? err.message : 'Firebase authentication failed.',
-      });
-    }
-
-    if (!identity.emailVerified) {
-      return res.status(403).json({ error: 'Your Google email address must be verified to sign in.' });
-    }
-
-    const now = new Date();
-    const outcome = await mutateDb((mutableDb) => {
-      const employee = mutableDb.users.find(
-        (u) => u.role === 'employee' && u.email === identity.email
-      );
-      if (!employee) {
-        return {
-          error: `No employee account found for ${identity.email}. Ask your administrator to create your account first.`,
-          status: 403 as const,
-        };
-      }
-      if (!employee.active) {
-        return {
-          error: 'This employee account has been deactivated. Contact your administrator.',
-          status: 403 as const,
-        };
-      }
-      sweepStaleSessionsInPlace(mutableDb, now);
-      employee.lastLoginAt = now.toISOString();
-      const session = createAuthSession(mutableDb, employee.id, 'employee', now);
-      return {
-        status: 200 as const,
-        token: session.token,
-        expiresAt: session.expiresAt,
-        dashboard: buildEmployeeDashboardPayload(mutableDb, employee, now),
-      };
-    });
-
-    if ('error' in outcome) {
-      return res.status(outcome.status).json({ error: outcome.error });
-    }
-
-    clearRateLimit(rateKey);
-    return res.json(outcome);
   });
 
   router.post('/auth/logout', standardJson, async (req: AuthenticatedRequest, res) => {

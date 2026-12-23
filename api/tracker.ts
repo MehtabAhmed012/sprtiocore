@@ -2,8 +2,6 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MB (supports compressed screenshot uploads)
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
-const DEFAULT_BACKEND_ORIGIN =
-  'https://ais-pre-xarzqmasej2r65da232z4a-592444641243.asia-east1.run.app';
 
 function sendJson(res: ServerResponse, status: number, payload: Record<string, unknown>): void {
   const body = JSON.stringify(payload);
@@ -15,11 +13,7 @@ function sendJson(res: ServerResponse, status: number, payload: Record<string, u
 }
 
 function getValidatedBackendOrigin(): string | null {
-  const raw = (
-    process.env.TRACKER_BACKEND_URL ||
-    process.env.APP_URL ||
-    DEFAULT_BACKEND_ORIGIN
-  ).trim();
+  const raw = (process.env.TRACKER_BACKEND_URL || process.env.APP_URL || '').trim();
   if (!raw || raw === 'MY_APP_URL') return null;
 
   try {

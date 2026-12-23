@@ -39,7 +39,6 @@ import QRCode from 'react-qr-code';
 import TrackerShell from './TrackerShell';
 import { PrivateScreenshotThumb, ScreenshotLightbox } from './ScreenshotLightbox';
 import { downloadAttendanceCsv, trackerFetch, TrackerApiError } from '../../lib/trackerApi';
-import { loginWithGoogle } from '../../lib/firebase';
 import {
   formatBytes,
   formatClockTimer,
@@ -96,8 +95,6 @@ export default function AdminTrackerPage() {
   const [authPassword, setAuthPassword] = useState('');
   const [authConfirmPassword, setAuthConfirmPassword] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
-  const [googleSubmitting, setGoogleSubmitting] = useState(false);
-  const [firebaseEnabled, setFirebaseEnabled] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
   // Two-Factor (Google / Microsoft Authenticator) state
@@ -220,14 +217,12 @@ export default function AdminTrackerPage() {
       adminEmail: string;
       setupRequired: boolean;
       totpSetupRequired: boolean;
-      firebaseEnabled?: boolean;
       serverTime: string;
     }>('/auth/admin/status')
       .then((res) => {
         if (!active) return;
         setSetupRequired(res.setupRequired);
         setTotpSetupRequired(res.totpSetupRequired);
-        if (typeof res.firebaseEnabled === 'boolean') setFirebaseEnabled(res.firebaseEnabled);
         if (res.adminEmail) setAdminEmail(res.adminEmail);
         syncServerTime(res.serverTime);
       })
@@ -477,52 +472,6 @@ export default function AdminTrackerPage() {
       setAuthError(err instanceof Error ? err.message : 'Invalid admin credentials.');
     } finally {
       setAuthSubmitting(false);
-    }
-  };
-
-  const handleAdminGoogleLogin = async () => {
-    setAuthError(null);
-    setGoogleSubmitting(true);
-    try {
-      const cred = await loginWithGoogle();
-      const idToken = await cred.user.getIdToken();
-      const res = await trackerFetch<{
-        requiresTwoFactor?: boolean;
-        challengeToken?: string;
-        adminEmail?: string;
-        token?: string;
-        user?: TrackerUserDTO;
-        serverTime?: string;
-      }>('/auth/admin/firebase', {
-        method: 'POST',
-        body: JSON.stringify({ idToken }),
-      });
-
-      if (res.requiresTwoFactor && res.challengeToken) {
-        setTotpChallenge({
-          challengeToken: res.challengeToken,
-          adminEmail: res.adminEmail || cred.user.email || adminEmail,
-        });
-        setTotpCodeInput('');
-        setUseRecoveryCodeMode(false);
-        return;
-      }
-
-      if (res.token && res.user) {
-        setToken(res.token);
-        setAdminUser(res.user);
-        syncServerTime(res.serverTime);
-        return;
-      }
-
-      setAuthError('Unexpected response from server. Please try again.');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      if (!msg.toLowerCase().includes('popup-closed-by-user')) {
-        setAuthError(msg);
-      }
-    } finally {
-      setGoogleSubmitting(false);
     }
   };
 
@@ -1331,37 +1280,8 @@ export default function AdminTrackerPage() {
               </button>
             </form>
 
-            {firebaseEnabled && (
-              <div className="space-y-3">
-                <div className="relative flex items-center justify-center">
-                  <div className="w-full border-t border-black/10 dark:border-white/10" />
-                  <span className="absolute bg-card-base px-2.5 font-mono text-[10px] uppercase tracking-widest text-text-muted">
-                    Or
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleAdminGoogleLogin()}
-                  disabled={googleSubmitting || authSubmitting}
-                  className="w-full py-2.5 rounded-xl border border-black/15 dark:border-white/15 bg-black/5 dark:bg-white/5 hover:border-primary/45 text-text-base font-semibold text-xs uppercase tracking-wider disabled:opacity-50 transition-colors flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  {googleSubmitting ? (
-                    <>
-                      <Loader2 size={14} className="animate-spin text-primary" />
-                      <span>Verifying Google Account…</span>
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck size={15} className="text-primary" />
-                      <span>Continue with Google (Firebase)</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            )}
-
             <div className="pt-3 border-t border-black/10 dark:border-white/10 text-center font-mono text-[10px] uppercase tracking-wider text-text-muted">
-              Supports Google / Microsoft Authenticator &amp; Firebase Auth
+              Supports Google Authenticator &amp; Microsoft Authenticator
             </div>
           </div>
         </div>
