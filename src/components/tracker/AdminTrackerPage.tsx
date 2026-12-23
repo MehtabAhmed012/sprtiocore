@@ -226,9 +226,13 @@ export default function AdminTrackerPage() {
         if (res.adminEmail) setAdminEmail(res.adminEmail);
         syncServerTime(res.serverTime);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
-        setAuthError('Unable to reach the tracker API server.');
+        setAuthError(
+          err instanceof TrackerApiError
+            ? err.message
+            : 'Unable to reach the tracker API server.'
+        );
       })
       .finally(() => {
         if (active) setCheckingStatus(false);

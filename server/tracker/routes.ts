@@ -303,11 +303,41 @@ export function startTrackerBackgroundJobs(): void {
 export function createTrackerRouter(): express.Router {
   const router = express.Router();
 
-  // Security headers strictly for all tracker API routes (never wildcard CORS)
+  // Security headers + strict origin-allowlist CORS (never wildcard) for tracker API routes
+  const allowedOrigins = new Set<string>([
+    'https://www.spatiocoretech.com',
+    'https://spatiocoretech.com',
+  ]);
+  const extraOrigins = (process.env.TRACKER_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  for (const origin of extraOrigins) {
+    allowedOrigins.add(origin);
+  }
+
   router.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('Pragma', 'no-cache');
+
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (reqOrigin && allowedOrigins.has(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+
+    if (req.method === 'OPTIONS') {
+      if (reqOrigin && allowedOrigins.has(reqOrigin)) {
+        return res.status(204).end();
+      }
+      return res.status(403).end();
+    }
+
     next();
   });
 

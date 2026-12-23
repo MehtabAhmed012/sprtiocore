@@ -2,6 +2,10 @@
   "cleanUrls": true,
   "rewrites": [
     {
+      "source": "/api/tracker/:path*",
+      "destination": "/api/tracker?__path=:path*"
+    },
+    {
       "source": "/((?!api/|OfficialPDF/|documents/|images/|assets/|.*\\..*).*)",
       "destination": "/index.html"
     }

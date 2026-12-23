@@ -28,7 +28,7 @@ import {
 } from 'lucide-react';
 import TrackerShell from './TrackerShell';
 import ConsentModal from './ConsentModal';
-import { trackerFetch, TrackerApiError } from '../../lib/trackerApi';
+import { TRACKER_API_BASE, trackerFetch, TrackerApiError } from '../../lib/trackerApi';
 import {
   captureAndCompressScreenshot,
   detectTrackerBrowserSupport,
@@ -321,7 +321,7 @@ export default function EmployeeTrackerPage() {
       const activeSession = dashboardRef.current?.activeSession;
       if (!currentToken || !activeSession) return;
       try {
-        void fetch('/api/tracker/employee/disconnect', {
+        void fetch(`${TRACKER_API_BASE}/employee/disconnect`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${currentToken}`,
