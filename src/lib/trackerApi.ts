@@ -60,7 +60,9 @@ export async function trackerFetch<T>(
       jsonErr ||
       (response.status === 404
         ? 'Tracker API endpoint was not found (404). Make sure the Node.js server is running or set TRACKER_BACKEND_URL / VITE_TRACKER_API_BASE for this domain.'
-        : `Request failed with status ${response.status}`);
+        : response.status >= 300 && response.status < 400
+          ? `Tracker API redirected (HTTP ${response.status}). Make sure TRACKER_BACKEND_URL / VITE_TRACKER_API_BASE points to a public server URL (not a private ais-dev / ais-pre preview URL).`
+          : `Request failed with status ${response.status}`);
     throw new TrackerApiError(response.status, errMsg);
   }
 

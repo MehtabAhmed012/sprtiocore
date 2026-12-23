@@ -166,6 +166,29 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       redirect: 'manual',
     });
 
+    // Catch auth/cookie-check redirects (e.g. private ais-dev / ais-pre AI Studio preview URLs)
+    if (upstream.status >= 300 && upstream.status < 400) {
+      const location = upstream.headers.get('location') || '';
+      const isAuthGate =
+        location.includes('__cookie_check') ||
+        location.includes('accounts.google.com') ||
+        location.includes('/_auth') ||
+        /^https:\/\/ais-(dev|pre)-/i.test(backendOrigin);
+
+      if (isAuthGate) {
+        sendJson(res, 502, {
+          error:
+            'TRACKER_BACKEND_URL points to a private login-gated preview URL (returned 302 cookie check). Publish the app to get a public Cloud Run URL (or host server.ts publicly) and update TRACKER_BACKEND_URL in Vercel.',
+        });
+        return;
+      }
+
+      sendJson(res, 502, {
+        error: `Upstream tracker backend redirected unexpectedly (HTTP ${upstream.status}). Check that TRACKER_BACKEND_URL uses the exact final public https:// origin with no trailing redirect.`,
+      });
+      return;
+    }
+
     res.statusCode = upstream.status;
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', upstream.headers.get('cache-control') || 'no-store, private');
