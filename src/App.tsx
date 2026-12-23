@@ -39,6 +39,10 @@ import BrochuresPage from './components/portal/BrochuresPage';
 import ProfilesPage from './components/portal/ProfilesPage';
 import DirectVisitingCard from './components/portal/DirectVisitingCard';
 
+// Employee Work Tracker & Admin Console
+import EmployeeTrackerPage from './components/tracker/EmployeeTrackerPage';
+import AdminTrackerPage from './components/tracker/AdminTrackerPage';
+
 function ScrollToAnchor() {
   const location = useLocation();
 
@@ -281,6 +285,12 @@ export default function App() {
                     </ProtectedRoute>
                   } 
                 />
+
+                {/* Employee Work Tracker & Separate Admin Routes */}
+                <Route path="/work-tracker" element={<EmployeeTrackerPage />} />
+                <Route path="/employee" element={<Navigate to="/work-tracker" replace />} />
+                <Route path="/tracker-admin" element={<AdminTrackerPage />} />
+
                 <Route path="/404" element={<NotFound />} />
                 <Route path="/403" element={<Forbidden />} />
                 <Route path="/501" element={<NotImplemented />} />

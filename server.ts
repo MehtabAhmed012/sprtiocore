@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
+import { createTrackerRouter, startTrackerBackgroundJobs } from './server/tracker/routes.ts';
 
 async function startServer() {
   const app = express();
@@ -12,6 +13,9 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
   });
+
+  // Employee Work Tracker API (mounted before Vite middleware & SPA catch-all)
+  app.use('/api/tracker', createTrackerRouter());
 
   // Explicitly serve /OfficialPDF with open framing headers for pdf iframes
   app.get([
@@ -378,6 +382,8 @@ async function startServer() {
       }
     });
   }
+
+  startTrackerBackgroundJobs();
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] Routing online at port ${PORT}`);

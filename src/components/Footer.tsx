@@ -144,7 +144,9 @@ export default function Footer() {
 
         <div className="border-t border-white/5 pt-8 flex flex-col md:flex-row items-center justify-between gap-6 text-[10px] sm:text-xs font-mono uppercase tracking-[0.2em] text-text-base/40">
            <p>© {new Date().getFullYear()} SpatioCore Tech. All Rights Reserved.</p>
-           <div className="flex gap-8 items-center">
+           <div className="flex flex-wrap justify-center gap-6 sm:gap-8 items-center">
+              <Link to="/work-tracker" className="hover:text-primary transition-colors">Employee Tracker</Link>
+              <Link to="/tracker-admin" className="hover:text-primary transition-colors">Tracker Admin</Link>
               <Link to="/privacy" className="hover:text-primary transition-colors">Privacy Policy</Link>
               <Link to="/terms" className="hover:text-primary transition-colors">Terms of Service</Link>
               { /* user ? (
