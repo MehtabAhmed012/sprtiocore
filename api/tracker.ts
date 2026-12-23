@@ -1,7 +1,24 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import express from 'express';
+import { createTrackerRouter } from '../server/tracker/routes.ts';
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MB (supports compressed screenshot uploads)
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+
+type VercelRequest = IncomingMessage & {
+  body?: unknown;
+  _body?: boolean;
+};
+
+let localApp: express.Express | null = null;
+function getLocalTrackerApp(): express.Express {
+  if (!localApp) {
+    localApp = express();
+    localApp.disable('x-powered-by');
+    localApp.use('/api/tracker', createTrackerRouter());
+  }
+  return localApp;
+}
 
 function sendJson(res: ServerResponse, status: number, payload: Record<string, unknown>): void {
   const body = JSON.stringify(payload);
@@ -13,8 +30,8 @@ function sendJson(res: ServerResponse, status: number, payload: Record<string, u
 }
 
 function getValidatedBackendOrigin(): string | null {
-  const raw = (process.env.TRACKER_BACKEND_URL || process.env.APP_URL || '').trim();
-  if (!raw || raw === 'MY_APP_URL') return null;
+  const raw = (process.env.TRACKER_BACKEND_URL || '').trim();
+  if (!raw) return null;
 
   try {
     const parsed = new URL(raw);
@@ -28,6 +45,10 @@ function getValidatedBackendOrigin(): string | null {
   } catch {
     return null;
   }
+}
+
+function normalizeHost(hostHeader: string): string {
+  return hostHeader.trim().toLowerCase().replace(/^www\./, '');
 }
 
 function resolveTrackerSubPath(req: IncomingMessage): { subPath: string; search: string } | null {
@@ -85,27 +106,45 @@ function readRequestBody(req: IncomingMessage): Promise<Buffer> {
   });
 }
 
+function handleLocallyWithExpress(
+  req: VercelRequest,
+  res: ServerResponse,
+  resolved: { subPath: string; search: string }
+): Promise<void> {
+  return new Promise((resolve) => {
+    const app = getLocalTrackerApp();
+    // Restore canonical Express path (strips Vercel rewrite ?__path=...)
+    req.url = `/api/tracker/${resolved.subPath}${resolved.search}`;
+
+    // If Vercel already parsed req.body, tell body-parser not to wait on an already-ended stream
+    if (req.body !== undefined && !req._body) {
+      req._body = true;
+    }
+
+    res.on('finish', resolve);
+    res.on('close', resolve);
+
+    app(req as unknown as express.Request, res as unknown as express.Response, () => {
+      if (!res.headersSent) {
+        sendJson(res, 404, { error: 'Tracker API endpoint not found.' });
+      }
+      resolve();
+    });
+  });
+}
+
 /**
- * Vercel Serverless Function proxy for /api/tracker/*
+ * Vercel Serverless Function handler for /api/tracker/*
  *
- * Forwards tracker API requests securely to the persistent Node.js backend
- * running `server.ts` (configured via `TRACKER_BACKEND_URL` in Vercel env vars)
- * so passwords, 2FA state, work sessions, and private screenshots are never
- * stored inside `public/` or ephemeral serverless `/tmp`.
+ * - If TRACKER_BACKEND_URL points to a DIFFERENT external public Node.js backend,
+ *   proxies requests to that persistent backend (catching 3xx auth-gate redirects).
+ * - If TRACKER_BACKEND_URL is unset OR points to this same host (e.g. www.spatiocoretech.com),
+ *   runs the Express tracker router directly in-process instead of returning 502.
  */
-export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+export default async function handler(req: VercelRequest, res: ServerResponse): Promise<void> {
   const method = (req.method || 'GET').toUpperCase();
   if (!ALLOWED_METHODS.has(method)) {
     sendJson(res, 405, { error: 'Method not allowed.' });
-    return;
-  }
-
-  const backendOrigin = getValidatedBackendOrigin();
-  if (!backendOrigin) {
-    sendJson(res, 503, {
-      error:
-        'Tracker API backend is not connected yet. Set TRACKER_BACKEND_URL in your hosting environment variables to the live Node.js server URL (running server.ts).',
-    });
     return;
   }
 
@@ -115,18 +154,23 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     return;
   }
 
-  const targetUrl = `${backendOrigin}/api/tracker/${resolved.subPath}${resolved.search}`;
+  const backendOrigin = getValidatedBackendOrigin();
+  const incomingHost = normalizeHost(
+    String(req.headers['x-forwarded-host'] || req.headers.host || '')
+  );
+  const targetHost = backendOrigin ? normalizeHost(new URL(backendOrigin).host) : '';
+  const isSameHostOrUnset = !backendOrigin || (Boolean(incomingHost) && incomingHost === targetHost);
 
-  // Avoid infinite proxy loop if TRACKER_BACKEND_URL points back at the same public host
-  const incomingHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
-  const targetHost = new URL(backendOrigin).host.toLowerCase();
-  if (incomingHost && incomingHost === targetHost) {
-    sendJson(res, 502, {
-      error:
-        'TRACKER_BACKEND_URL cannot point to the same static frontend host. Point it to the deployed Node.js backend server.',
-    });
+  if (isSameHostOrUnset) {
+    // Signal ephemeral storage mode when running inside serverless /tmp without an external DB/server
+    if (process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME)) {
+      res.setHeader('X-Tracker-Runtime', 'vercel-serverless');
+    }
+    await handleLocallyWithExpress(req, res, resolved);
     return;
   }
+
+  const targetUrl = `${backendOrigin}/api/tracker/${resolved.subPath}${resolved.search}`;
 
   const headers: Record<string, string> = {};
   const forwardList = ['authorization', 'content-type', 'accept', 'origin'];
@@ -144,9 +188,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   let body: Buffer | undefined;
   if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
     try {
-      const buf = await readRequestBody(req);
-      if (buf.length > 0) {
-        body = buf;
+      if (req.body !== undefined) {
+        body = Buffer.isBuffer(req.body)
+          ? req.body
+          : typeof req.body === 'string'
+            ? Buffer.from(req.body, 'utf-8')
+            : Buffer.from(JSON.stringify(req.body), 'utf-8');
+      } else {
+        const buf = await readRequestBody(req);
+        if (buf.length > 0) {
+          body = buf;
+        }
       }
     } catch (err) {
       if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
@@ -178,13 +230,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (isAuthGate) {
         sendJson(res, 502, {
           error:
-            'TRACKER_BACKEND_URL points to a private login-gated preview URL (returned 302 cookie check). Publish the app to get a public Cloud Run URL (or host server.ts publicly) and update TRACKER_BACKEND_URL in Vercel.',
+            'TRACKER_BACKEND_URL points to a private login-gated preview URL (returned 302 cookie check). Remove TRACKER_BACKEND_URL to run in-process on Vercel, or point it to a public Node.js server URL.',
         });
         return;
       }
 
       sendJson(res, 502, {
-        error: `Upstream tracker backend redirected unexpectedly (HTTP ${upstream.status}). Check that TRACKER_BACKEND_URL uses the exact final public https:// origin with no trailing redirect.`,
+        error: `Upstream tracker backend redirected unexpectedly (HTTP ${upstream.status}). Check that TRACKER_BACKEND_URL uses the exact final public https:// origin.`,
       });
       return;
     }

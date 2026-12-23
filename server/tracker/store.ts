@@ -4,6 +4,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import type {
@@ -18,10 +19,28 @@ import type {
 import { TRACKER_CONSTANTS } from './types.ts';
 import { getPktDateString } from './security.ts';
 
-const BASE_DATA_DIR = path.resolve(
-  process.cwd(),
-  process.env.TRACKER_DATA_DIR?.trim() || 'private_data'
-);
+function resolveWritableDataDir(): string {
+  const isServerless =
+    process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+  const custom = process.env.TRACKER_DATA_DIR?.trim();
+  const preferred = custom
+    ? path.resolve(process.cwd(), custom)
+    : isServerless
+      ? path.resolve(os.tmpdir(), 'spatiocore-tracker')
+      : path.resolve(process.cwd(), 'private_data');
+
+  try {
+    fs.mkdirSync(preferred, { recursive: true, mode: 0o700 });
+    fs.accessSync(preferred, fs.constants.W_OK);
+    return preferred;
+  } catch {
+    const fallback = path.resolve(os.tmpdir(), 'spatiocore-tracker');
+    fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
+    return fallback;
+  }
+}
+
+const BASE_DATA_DIR = resolveWritableDataDir();
 const DB_FILE_PATH = path.resolve(BASE_DATA_DIR, 'tracker-db.json');
 export const SCREENSHOTS_DIR = path.resolve(BASE_DATA_DIR, 'screenshots');
 
