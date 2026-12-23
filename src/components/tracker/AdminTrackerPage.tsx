@@ -90,6 +90,8 @@ export default function AdminTrackerPage() {
   const [totpSetupRequired, setTotpSetupRequired] = useState(false);
   const [adminEmail, setAdminEmail] = useState('');
   const [emailLocked, setEmailLocked] = useState(false);
+  const [storageMode, setStorageMode] = useState<'persistent' | 'ephemeral'>('persistent');
+  const [hasPersistentSecret, setHasPersistentSecret] = useState(true);
 
   // Login / Setup forms
   const [setupName, setSetupName] = useState('');
@@ -217,6 +219,8 @@ export default function AdminTrackerPage() {
       envConfigured: boolean;
       adminEmail: string;
       emailLocked?: boolean;
+      storageMode?: 'persistent' | 'ephemeral';
+      hasPersistentSecret?: boolean;
       setupRequired: boolean;
       totpSetupRequired: boolean;
       serverTime: string;
@@ -227,6 +231,10 @@ export default function AdminTrackerPage() {
         setTotpSetupRequired(res.totpSetupRequired);
         setAdminEmail(res.adminEmail || '');
         setEmailLocked(Boolean(res.emailLocked));
+        if (res.storageMode) setStorageMode(res.storageMode);
+        if (typeof res.hasPersistentSecret === 'boolean') {
+          setHasPersistentSecret(res.hasPersistentSecret);
+        }
         syncServerTime(res.serverTime);
       })
       .catch((err) => {
@@ -1952,6 +1960,22 @@ export default function AdminTrackerPage() {
         ============================================================ */}
         {activeTab === 'settings' && (
           <div className="max-w-2xl space-y-6">
+            {storageMode === 'ephemeral' && (
+              <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 text-xs text-amber-200 space-y-1.5">
+                <div className="font-display font-bold uppercase tracking-wider text-amber-300">
+                  Temporary Serverless Storage Active
+                </div>
+                <p className="text-amber-100/90 leading-relaxed">
+                  This deployment is running on Vercel serverless storage, which resets on cold starts.
+                  {!hasPersistentSecret && ' Add a signing secret (or admin password) in your hosting environment variables so sessions stay valid across instances.'}{' '}
+                  For permanent employee records, attendance history, and screenshots, host{' '}
+                  <span className="font-mono">server.ts</span> on a persistent Node.js server and set{' '}
+                  <span className="font-mono">TRACKER_BACKEND_URL</span> on Vercel. See{' '}
+                  <span className="font-mono">TRACKER_PRODUCTION_SETUP.md</span> for step-by-step instructions.
+                </p>
+              </div>
+            )}
+
             <form
               onSubmit={handleSaveSettings}
               className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-6 space-y-5"

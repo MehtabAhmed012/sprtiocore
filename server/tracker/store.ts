@@ -19,37 +19,55 @@ import type {
 import { TRACKER_CONSTANTS } from './types.ts';
 import { getPktDateString } from './security.ts';
 
-function resolveWritableDataDir(): string {
-  const isServerless =
-    process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+const IS_SERVERLESS_RUNTIME =
+  process.env.VERCEL === '1' ||
+  Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME) ||
+  Boolean(process.env.NETLIFY);
+
+export const STORAGE_MODE: 'persistent' | 'ephemeral' = IS_SERVERLESS_RUNTIME
+  ? 'ephemeral'
+  : 'persistent';
+
+let resolvedDirs: { baseDir: string; dbFilePath: string; screenshotsDir: string } | null = null;
+
+function getStoragePaths(): { baseDir: string; dbFilePath: string; screenshotsDir: string } {
+  if (resolvedDirs) return resolvedDirs;
+
   const custom = process.env.TRACKER_DATA_DIR?.trim();
   const preferred = custom
     ? path.resolve(process.cwd(), custom)
-    : isServerless
+    : IS_SERVERLESS_RUNTIME
       ? path.resolve(os.tmpdir(), 'spatiocore-tracker')
       : path.resolve(process.cwd(), 'private_data');
 
+  let chosen = preferred;
   try {
     fs.mkdirSync(preferred, { recursive: true, mode: 0o700 });
     fs.accessSync(preferred, fs.constants.W_OK);
-    return preferred;
   } catch {
-    const fallback = path.resolve(os.tmpdir(), 'spatiocore-tracker');
-    fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
-    return fallback;
+    chosen = path.resolve(os.tmpdir(), 'spatiocore-tracker');
+    try {
+      fs.mkdirSync(chosen, { recursive: true, mode: 0o700 });
+    } catch {
+      // Directory may already exist or be created on first write
+    }
   }
+
+  resolvedDirs = {
+    baseDir: chosen,
+    dbFilePath: path.resolve(chosen, 'tracker-db.json'),
+    screenshotsDir: path.resolve(chosen, 'screenshots'),
+  };
+  return resolvedDirs;
 }
 
-const BASE_DATA_DIR = resolveWritableDataDir();
-const DB_FILE_PATH = path.resolve(BASE_DATA_DIR, 'tracker-db.json');
-export const SCREENSHOTS_DIR = path.resolve(BASE_DATA_DIR, 'screenshots');
-
 function ensurePrivateDirectories(): void {
-  if (!fs.existsSync(BASE_DATA_DIR)) {
-    fs.mkdirSync(BASE_DATA_DIR, { recursive: true, mode: 0o700 });
+  const { baseDir, screenshotsDir } = getStoragePaths();
+  if (!fs.existsSync(baseDir)) {
+    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
   }
-  if (!fs.existsSync(SCREENSHOTS_DIR)) {
-    fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true, mode: 0o700 });
+  if (!fs.existsSync(screenshotsDir)) {
+    fs.mkdirSync(screenshotsDir, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -80,15 +98,16 @@ let writeQueue: Promise<void> = Promise.resolve();
 function loadDatabase(): TrackerDatabase {
   if (cachedDb) return cachedDb;
   ensurePrivateDirectories();
+  const { dbFilePath } = getStoragePaths();
 
-  if (!fs.existsSync(DB_FILE_PATH)) {
+  if (!fs.existsSync(dbFilePath)) {
     cachedDb = createDefaultDatabase();
     persistDatabaseSync(cachedDb);
     return cachedDb;
   }
 
   try {
-    const raw = fs.readFileSync(DB_FILE_PATH, 'utf-8');
+    const raw = fs.readFileSync(dbFilePath, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<TrackerDatabase>;
     const defaults = createDefaultDatabase();
     cachedDb = {
@@ -106,9 +125,9 @@ function loadDatabase(): TrackerDatabase {
     return cachedDb;
   } catch (err) {
     console.error('[TrackerStore] Failed to parse database file, starting fresh backup:', err);
-    const backupPath = `${DB_FILE_PATH}.corrupt-${Date.now()}`;
+    const backupPath = `${dbFilePath}.corrupt-${Date.now()}`;
     try {
-      fs.renameSync(DB_FILE_PATH, backupPath);
+      fs.renameSync(dbFilePath, backupPath);
     } catch {
       // Ignore rename error
     }
@@ -120,10 +139,11 @@ function loadDatabase(): TrackerDatabase {
 
 function persistDatabaseSync(db: TrackerDatabase): void {
   ensurePrivateDirectories();
-  const tmpPath = `${DB_FILE_PATH}.tmp-${crypto.randomUUID()}`;
+  const { dbFilePath } = getStoragePaths();
+  const tmpPath = `${dbFilePath}.tmp-${crypto.randomUUID()}`;
   const serialized = JSON.stringify(db, null, 2);
   fs.writeFileSync(tmpPath, serialized, { encoding: 'utf-8', mode: 0o600 });
-  fs.renameSync(tmpPath, DB_FILE_PATH);
+  fs.renameSync(tmpPath, dbFilePath);
 }
 
 export function getDb(): TrackerDatabase {
@@ -146,8 +166,9 @@ export function resolvePrivateScreenshotPath(storageKey: string): string | null 
   if (!storageKey || !/^[a-zA-Z0-9_\-]+\.(webp|jpg)$/.test(storageKey)) {
     return null;
   }
-  const resolved = path.resolve(SCREENSHOTS_DIR, storageKey);
-  if (!resolved.startsWith(SCREENSHOTS_DIR + path.sep)) {
+  const { screenshotsDir } = getStoragePaths();
+  const resolved = path.resolve(screenshotsDir, storageKey);
+  if (!resolved.startsWith(screenshotsDir + path.sep)) {
     return null;
   }
   return resolved;

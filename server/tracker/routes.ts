@@ -3,9 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
+import {
+  createMiniJsonParser,
+  createMiniRouter,
+  type MiniHandler,
+  type MiniNext,
+  type MiniRequest,
+  type MiniResponse,
+  type MiniRouter,
+} from './miniRouter.ts';
 import {
   TRACKER_CONSTANTS,
   type ActivityEvent,
@@ -30,17 +38,21 @@ import {
   hashPassword,
   hashRecoveryCode,
   hashToken,
+  hasPersistentSigningSecret,
   isValidDatePkt,
   isValidEmail,
   isValidId,
   normalizeEmail,
   sanitizeText,
   sanitizeUser,
+  signStatelessToken,
   timingSafeEqualString,
   verifyPassword,
+  verifyStatelessToken,
   verifyTotpCode,
 } from './security.ts';
 import {
+  STORAGE_MODE,
   computeSessionTotals,
   deletePrivateScreenshotFile,
   getActiveSessionForEmployee,
@@ -54,9 +66,14 @@ import {
   writePrivateScreenshotFile,
 } from './store.ts';
 
-interface AuthenticatedRequest extends Request {
+interface AuthenticatedRequest extends MiniRequest {
   trackerUser?: TrackerUser;
   trackerSessionId?: string;
+}
+
+export interface TrackerRouterDeps {
+  Router?: () => unknown;
+  json?: (options?: { limit?: string }) => unknown;
 }
 
 const ALLOWED_SCREENSHOT_EVENTS: ReadonlySet<string> = new Set<ScreenshotEventType>([
@@ -79,12 +96,19 @@ function getEnvAdminCredentials(): { email: string; password: string } | null {
   return { email, password };
 }
 
+function getEnvAdminTotpSecret(): string | null {
+  const raw = (process.env.TRACKER_ADMIN_TOTP_SECRET || '').trim().replace(/\s+/g, '').toUpperCase();
+  if (raw.length >= 16 && /^[A-Z2-7]+$/.test(raw)) {
+    return raw;
+  }
+  return null;
+}
+
 interface PendingAdminSetup {
   email: string;
   name: string;
   passwordHash: string;
   totpSecret: string;
-  expiresAtMs: number;
   mode: 'initial' | 'totp_only_env' | 're_enroll';
   targetAdminId?: string;
 }
@@ -92,32 +116,26 @@ interface PendingAdminSetup {
 interface PendingTotpChallenge {
   userId: string;
   email: string;
-  expiresAtMs: number;
-  attempts: number;
 }
 
-const pendingAdminSetups = new Map<string, PendingAdminSetup>();
-const pendingTotpChallenges = new Map<string, PendingTotpChallenge>();
-
-function prunePendingAuthMaps(): void {
-  const now = Date.now();
-  for (const [k, v] of pendingAdminSetups.entries()) {
-    if (v.expiresAtMs <= now) pendingAdminSetups.delete(k);
-  }
-  for (const [k, v] of pendingTotpChallenges.entries()) {
-    if (v.expiresAtMs <= now) pendingTotpChallenges.delete(k);
-  }
+interface StatelessSessionPayload {
+  sid: string;
+  uid: string;
+  role: UserRole;
+  email: string;
 }
 
-function getClientIp(req: Request): string {
+const revokedStatelessSessionIds = new Set<string>();
+
+function getClientIp(req: MiniRequest): string {
   const forwarded = req.headers['x-forwarded-for'];
   if (typeof forwarded === 'string' && forwarded.length > 0) {
     return forwarded.split(',')[0].trim();
   }
-  return req.socket.remoteAddress || 'unknown';
+  return req.socket?.remoteAddress || 'unknown';
 }
 
-function extractBearerToken(req: Request): string | null {
+function extractBearerToken(req: MiniRequest): string | null {
   const header = req.headers.authorization;
   if (!header || typeof header !== 'string') return null;
   if (!header.startsWith('Bearer ')) return null;
@@ -125,23 +143,80 @@ function extractBearerToken(req: Request): string | null {
   return token.length >= 20 ? token : null;
 }
 
+async function ensureEnvAdminUser(
+  db: ReturnType<typeof getDb>,
+  envAdmin: { email: string; password: string },
+  envTotpSecret: string | null,
+  nowIso: string
+): Promise<TrackerUser> {
+  let adminUser = db.users.find((u) => u.role === 'admin' && u.email === envAdmin.email);
+  if (!adminUser) {
+    const envPasswordHash = await hashPassword(envAdmin.password);
+    adminUser = {
+      id: `env-admin-${hashToken(envAdmin.email).slice(0, 16)}`,
+      email: envAdmin.email,
+      name: 'Admin',
+      department: 'Administration',
+      jobTitle: 'System Administrator',
+      role: 'admin',
+      passwordHash: envPasswordHash,
+      active: true,
+      consentAccepted: true,
+      consentAcceptedAt: nowIso,
+      consentVersion: db.settings.consentVersion,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastLoginAt: null,
+      totpEnabled: Boolean(envTotpSecret),
+      totpSecret: envTotpSecret || null,
+      totpLastUsedStep: null,
+      recoveryCodeHashes: [],
+    };
+    db.users.push(adminUser);
+  } else {
+    adminUser.active = true;
+    if (envTotpSecret && !adminUser.totpSecret) {
+      adminUser.totpSecret = envTotpSecret;
+      adminUser.totpEnabled = true;
+    }
+    adminUser.updatedAt = nowIso;
+  }
+  return adminUser;
+}
+
 function createAuthSession(
   db: ReturnType<typeof getDb>,
   userId: string,
   role: UserRole,
-  nowDate: Date
+  nowDate: Date,
+  email?: string
 ): { token: string; expiresAt: string } {
-  const rawToken = generateOpaqueToken();
-  const tokenHash = hashToken(rawToken);
+  const sid = crypto.randomUUID();
   const ttlHours =
     role === 'admin'
       ? TRACKER_CONSTANTS.ADMIN_SESSION_TTL_HOURS
       : TRACKER_CONSTANTS.SESSION_TTL_HOURS;
-  const expiresAt = new Date(nowDate.getTime() + ttlHours * 60 * 60 * 1000).toISOString();
+  const ttlMs = ttlHours * 60 * 60 * 1000;
+
+  let rawToken: string;
+  let expiresAt: string;
+
+  if (STORAGE_MODE === 'ephemeral' && hasPersistentSigningSecret()) {
+    const signed = signStatelessToken(
+      'session',
+      { sid, uid: userId, role, email: email || '' },
+      ttlMs
+    );
+    rawToken = signed.token;
+    expiresAt = signed.expiresAt;
+  } else {
+    rawToken = generateOpaqueToken();
+    expiresAt = new Date(nowDate.getTime() + ttlMs).toISOString();
+  }
 
   db.authSessions.push({
-    id: crypto.randomUUID(),
-    tokenHash,
+    id: sid,
+    tokenHash: hashToken(rawToken),
     userId,
     role,
     createdAt: nowDate.toISOString(),
@@ -152,7 +227,7 @@ function createAuthSession(
   return { token: rawToken, expiresAt };
 }
 
-async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+async function requireAuth(req: AuthenticatedRequest, res: MiniResponse, next: MiniNext) {
   const rawToken = extractBearerToken(req);
   if (!rawToken) {
     return res.status(401).json({ error: 'Authentication required. Please sign in.' });
@@ -161,29 +236,60 @@ async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextF
   const tokenHash = hashToken(rawToken);
   const db = getDb();
   const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const session = db.authSessions.find((s) => s.tokenHash === tokenHash);
 
-  if (!session || Date.parse(session.expiresAt) <= nowMs) {
-    return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+  if (session) {
+    if (Date.parse(session.expiresAt) <= nowMs) {
+      return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+    }
+
+    const user = db.users.find((u) => u.id === session.userId);
+    if (!user) {
+      return res.status(401).json({ error: 'Account not found.' });
+    }
+
+    if (user.role === 'employee' && !user.active) {
+      return res.status(403).json({ error: 'Your account has been deactivated by an administrator.' });
+    }
+
+    req.trackerUser = user;
+    req.trackerSessionId = session.id;
+    session.lastSeenAt = nowIso;
+    return next();
   }
 
-  const user = db.users.find((u) => u.id === session.userId);
-  if (!user) {
-    return res.status(401).json({ error: 'Account not found.' });
+  // Stateless fallback for serverless cold starts (only active when signing secret is configured)
+  if (hasPersistentSigningSecret()) {
+    const payload = verifyStatelessToken<StatelessSessionPayload>(rawToken, 'session');
+    if (payload && payload.sid && payload.uid && !revokedStatelessSessionIds.has(payload.sid)) {
+      let user = db.users.find((u) => u.id === payload.uid);
+      if (!user && payload.role === 'admin') {
+        const envAdmin = getEnvAdminCredentials();
+        const envTotpSecret = getEnvAdminTotpSecret();
+        if (envAdmin && envTotpSecret && normalizeEmail(payload.email) === envAdmin.email) {
+          user = await mutateDb((mutableDb) =>
+            ensureEnvAdminUser(mutableDb, envAdmin, envTotpSecret, nowIso)
+          );
+        }
+      }
+
+      if (user) {
+        if (user.role === 'employee' && !user.active) {
+          return res.status(403).json({ error: 'Your account has been deactivated by an administrator.' });
+        }
+        req.trackerUser = user;
+        req.trackerSessionId = payload.sid;
+        return next();
+      }
+    }
   }
 
-  if (user.role === 'employee' && !user.active) {
-    return res.status(403).json({ error: 'Your account has been deactivated by an administrator.' });
-  }
-
-  req.trackerUser = user;
-  req.trackerSessionId = session.id;
-  session.lastSeenAt = new Date(nowMs).toISOString();
-  next();
+  return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
 }
 
 function requireRole(role: UserRole) {
-  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  return (req: AuthenticatedRequest, res: MiniResponse, next: MiniNext) => {
     if (!req.trackerUser) {
       return res.status(401).json({ error: 'Authentication required.' });
     }
@@ -300,8 +406,8 @@ export function startTrackerBackgroundJobs(): void {
   }, 60 * 60 * 1000).unref?.();
 }
 
-export function createTrackerRouter(): express.Router {
-  const router = express.Router();
+export function createTrackerRouter(deps?: TrackerRouterDeps): MiniRouter {
+  const router = (deps?.Router ? deps.Router() : createMiniRouter()) as MiniRouter;
 
   // Security headers + strict origin-allowlist CORS (never wildcard) for tracker API routes
   const allowedOrigins = new Set<string>([
@@ -342,8 +448,9 @@ export function createTrackerRouter(): express.Router {
   });
 
   // Strict JSON parser for non-upload routes
-  const standardJson = express.json({ limit: '64kb' });
-  const screenshotJson = express.json({ limit: '4mb' });
+  const jsonFactory = deps?.json ?? createMiniJsonParser;
+  const standardJson = jsonFactory({ limit: '64kb' }) as MiniHandler;
+  const screenshotJson = jsonFactory({ limit: '4mb' }) as MiniHandler;
 
   // =========================================================================
   // PUBLIC HEALTH & AUTH ROUTES
@@ -356,11 +463,14 @@ export function createTrackerRouter(): express.Router {
       serverTime: new Date().toISOString(),
       timezone: TRACKER_CONSTANTS.TIMEZONE,
       consentVersion: db.settings.consentVersion,
+      storageMode: STORAGE_MODE,
+      hasPersistentSecret: hasPersistentSigningSecret(),
     });
   });
 
   router.get('/auth/admin/status', (_req, res) => {
     const envAdmin = getEnvAdminCredentials();
+    const envTotpSecret = getEnvAdminTotpSecret();
     const configuredEmail = getConfiguredAdminEmail();
     const db = getDb();
     const dbAdmin = configuredEmail
@@ -368,10 +478,14 @@ export function createTrackerRouter(): express.Router {
       : db.users.find((u) => u.role === 'admin' && u.active);
     const activeEmail = configuredEmail || dbAdmin?.email || '';
     const hasPassword = Boolean(envAdmin) || Boolean(dbAdmin?.passwordHash);
-    const hasTotp = Boolean(dbAdmin?.totpEnabled && dbAdmin?.totpSecret);
+    const hasTotp =
+      Boolean(envAdmin && envTotpSecret) || Boolean(dbAdmin?.totpEnabled && dbAdmin?.totpSecret);
 
     res.json({
       envConfigured: Boolean(envAdmin),
+      envTotpConfigured: Boolean(envTotpSecret),
+      storageMode: STORAGE_MODE,
+      hasPersistentSecret: hasPersistentSigningSecret(),
       adminEmail: activeEmail,
       emailLocked: Boolean(configuredEmail || dbAdmin?.email),
       setupRequired: !hasPassword,
@@ -390,7 +504,6 @@ export function createTrackerRouter(): express.Router {
 
   // First-time Admin Setup Step 1: validate password & generate QR secret for Google / Microsoft Authenticator
   router.post('/auth/admin/setup-init', standardJson, async (req, res) => {
-    prunePendingAuthMaps();
     const ip = getClientIp(req);
     if (!checkRateLimit(`admin-setup:${ip}`, 12, 15 * 60 * 1000)) {
       return res.status(429).json({ error: 'Too many setup attempts. Please wait and try again.' });
@@ -443,32 +556,31 @@ export function createTrackerRouter(): express.Router {
 
     const passwordHash = await hashPassword(password);
     const totpSecret = generateTotpSecret();
-    const rawSetupToken = generateOpaqueToken();
-    const expiresAtMs = Date.now() + TRACKER_CONSTANTS.TOTP_SETUP_TTL_MS;
-
-    pendingAdminSetups.set(hashToken(rawSetupToken), {
-      email: adminEmail,
-      name,
-      passwordHash,
-      totpSecret,
-      expiresAtMs,
-      mode: 'initial',
-    });
+    const signedSetup = signStatelessToken(
+      'admin_setup',
+      {
+        email: adminEmail,
+        name,
+        passwordHash,
+        totpSecret,
+        mode: 'initial',
+      },
+      TRACKER_CONSTANTS.TOTP_SETUP_TTL_MS
+    );
 
     return res.status(200).json({
-      setupToken: rawSetupToken,
+      setupToken: signedSetup.token,
       adminEmail,
       totpSecret,
       totpSecretFormatted: formatTotpSecretForDisplay(totpSecret),
       otpauthUri: buildOtpAuthUri(adminEmail, totpSecret),
       issuer: TRACKER_CONSTANTS.TOTP_ISSUER,
-      expiresAt: new Date(expiresAtMs).toISOString(),
+      expiresAt: signedSetup.expiresAt,
     });
   });
 
   // First-time Admin Setup Step 2: verify live 6-digit code from Google or Microsoft Authenticator
   router.post('/auth/admin/setup-confirm', standardJson, async (req, res) => {
-    prunePendingAuthMaps();
     const ip = getClientIp(req);
     if (!checkRateLimit(`admin-setup-confirm:${ip}`, 20, 15 * 60 * 1000)) {
       return res.status(429).json({ error: 'Too many verification attempts. Please wait and try again.' });
@@ -481,11 +593,9 @@ export function createTrackerRouter(): express.Router {
       return res.status(400).json({ error: 'Setup session token is required. Please restart setup.' });
     }
 
-    const setupKey = hashToken(rawSetupToken);
-    const pending = pendingAdminSetups.get(setupKey);
-    if (!pending || pending.expiresAtMs <= Date.now()) {
-      pendingAdminSetups.delete(setupKey);
-      return res.status(400).json({ error: 'Setup session expired. Please restart first-time setup.' });
+    const pending = verifyStatelessToken<PendingAdminSetup>(rawSetupToken, 'admin_setup');
+    if (!pending) {
+      return res.status(400).json({ error: 'Setup session expired or invalid. Please restart first-time setup.' });
     }
 
     if (pending.mode === 're_enroll') {
@@ -547,7 +657,7 @@ export function createTrackerRouter(): express.Router {
       db.settings.adminSetupCompleted = true;
       db.settings.updatedAt = nowIso;
 
-      const session = createAuthSession(db, adminUser.id, 'admin', now);
+      const session = createAuthSession(db, adminUser.id, 'admin', now, adminUser.email);
       return {
         conflict: false as const,
         token: session.token,
@@ -557,8 +667,6 @@ export function createTrackerRouter(): express.Router {
         serverTime: nowIso,
       };
     });
-
-    pendingAdminSetups.delete(setupKey);
 
     if (outcome.conflict) {
       return res.status(409).json({
@@ -571,7 +679,6 @@ export function createTrackerRouter(): express.Router {
 
   // Admin Login Step 1: verify email & password (NEVER grants session token without 2FA verification)
   router.post('/auth/admin/login', standardJson, async (req, res) => {
-    prunePendingAuthMaps();
     const configuredEmail = getConfiguredAdminEmail();
     const email = normalizeEmail(req.body?.email || configuredEmail);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -592,6 +699,7 @@ export function createTrackerRouter(): express.Router {
     }
 
     const envAdmin = getEnvAdminCredentials();
+    const envTotpSecret = getEnvAdminTotpSecret();
     const now = new Date();
     const nowIso = now.toISOString();
 
@@ -603,38 +711,9 @@ export function createTrackerRouter(): express.Router {
         return res.status(401).json({ error: 'Invalid admin email or password.' });
       }
 
-      const envPasswordHash = await hashPassword(envAdmin.password);
-      verifiedAdmin = await mutateDb((db) => {
-        let adminUser = db.users.find((u) => u.role === 'admin' && u.email === envAdmin.email);
-        if (!adminUser) {
-          adminUser = {
-            id: crypto.randomUUID(),
-            email: envAdmin.email,
-            name: 'Admin',
-            department: 'Administration',
-            jobTitle: 'System Administrator',
-            role: 'admin',
-            passwordHash: envPasswordHash,
-            active: true,
-            consentAccepted: true,
-            consentAcceptedAt: nowIso,
-            consentVersion: db.settings.consentVersion,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-            lastLoginAt: null,
-            totpEnabled: false,
-            totpSecret: null,
-            totpLastUsedStep: null,
-            recoveryCodeHashes: [],
-          };
-          db.users.push(adminUser);
-        } else {
-          adminUser.active = true;
-          adminUser.passwordHash = envPasswordHash;
-          adminUser.updatedAt = nowIso;
-        }
-        return adminUser;
-      });
+      verifiedAdmin = await mutateDb((db) =>
+        ensureEnvAdminUser(db, envAdmin, envTotpSecret, nowIso)
+      );
     } else {
       const db = getDb();
       const candidate = db.users.find((u) => u.role === 'admin' && u.email === email && u.active);
@@ -650,58 +729,57 @@ export function createTrackerRouter(): express.Router {
 
     clearRateLimit(rateKey);
 
-    // If Authenticator 2FA has not been paired yet (e.g., password supplied via env var), require pairing now
+    // If Authenticator 2FA has not been paired yet (e.g., password supplied via env var without TOTP secret), require pairing now
     if (!verifiedAdmin.totpEnabled || !verifiedAdmin.totpSecret) {
       const totpSecret = generateTotpSecret();
-      const rawSetupToken = generateOpaqueToken();
-      const expiresAtMs = Date.now() + TRACKER_CONSTANTS.TOTP_SETUP_TTL_MS;
-
-      pendingAdminSetups.set(hashToken(rawSetupToken), {
-        email: verifiedAdmin.email,
-        name: verifiedAdmin.name,
-        passwordHash: verifiedAdmin.passwordHash,
-        totpSecret,
-        expiresAtMs,
-        mode: 'totp_only_env',
-        targetAdminId: verifiedAdmin.id,
-      });
+      const signedSetup = signStatelessToken(
+        'admin_setup',
+        {
+          email: verifiedAdmin.email,
+          name: verifiedAdmin.name,
+          passwordHash: verifiedAdmin.passwordHash,
+          totpSecret,
+          mode: 'totp_only_env',
+          targetAdminId: verifiedAdmin.id,
+        },
+        TRACKER_CONSTANTS.TOTP_SETUP_TTL_MS
+      );
 
       return res.json({
         requiresTotpEnrollment: true,
-        setupToken: rawSetupToken,
+        setupToken: signedSetup.token,
         adminEmail: verifiedAdmin.email,
         totpSecret,
         totpSecretFormatted: formatTotpSecretForDisplay(totpSecret),
         otpauthUri: buildOtpAuthUri(verifiedAdmin.email, totpSecret),
         issuer: TRACKER_CONSTANTS.TOTP_ISSUER,
-        expiresAt: new Date(expiresAtMs).toISOString(),
+        expiresAt: signedSetup.expiresAt,
       });
     }
 
-    // Issue single-use 5-minute 2FA challenge token
-    const rawChallengeToken = generateOpaqueToken();
-    const expiresAtMs = Date.now() + TRACKER_CONSTANTS.TOTP_CHALLENGE_TTL_MS;
-    pendingTotpChallenges.set(hashToken(rawChallengeToken), {
-      userId: verifiedAdmin.id,
-      email: verifiedAdmin.email,
-      expiresAtMs,
-      attempts: 0,
-    });
+    // Issue stateless HMAC-signed 5-minute 2FA challenge token
+    const signedChallenge = signStatelessToken(
+      'admin_2fa',
+      {
+        userId: verifiedAdmin.id,
+        email: verifiedAdmin.email,
+      },
+      TRACKER_CONSTANTS.TOTP_CHALLENGE_TTL_MS
+    );
 
     return res.json({
       requiresTwoFactor: true,
-      challengeToken: rawChallengeToken,
+      challengeToken: signedChallenge.token,
       adminEmail: verifiedAdmin.email,
-      expiresAt: new Date(expiresAtMs).toISOString(),
+      expiresAt: signedChallenge.expiresAt,
     });
   });
 
   // Admin Login Step 2: verify 6-digit code from Google / Microsoft Authenticator OR single-use recovery code
   router.post('/auth/admin/verify-2fa', standardJson, async (req, res) => {
-    prunePendingAuthMaps();
     const ip = getClientIp(req);
     const rateKey = `admin-2fa:${ip}`;
-    if (!checkRateLimit(rateKey, 20, 15 * 60 * 1000)) {
+    if (!checkRateLimit(rateKey, 10, 15 * 60 * 1000)) {
       return res.status(429).json({ error: 'Too many authenticator attempts. Please wait 15 minutes.' });
     }
 
@@ -714,23 +792,33 @@ export function createTrackerRouter(): express.Router {
       return res.status(400).json({ error: 'Challenge token and verification code are required.' });
     }
 
-    const challengeKey = hashToken(rawChallengeToken);
-    const challenge = pendingTotpChallenges.get(challengeKey);
-    if (!challenge || challenge.expiresAtMs <= Date.now()) {
-      pendingTotpChallenges.delete(challengeKey);
-      return res.status(401).json({ error: 'Verification challenge expired. Please sign in with your password again.' });
-    }
-
-    if (challenge.attempts >= 5) {
-      pendingTotpChallenges.delete(challengeKey);
-      return res.status(429).json({ error: 'Too many failed codes. Please start sign-in again.' });
+    const challenge = verifyStatelessToken<PendingTotpChallenge>(rawChallengeToken, 'admin_2fa');
+    if (!challenge) {
+      return res.status(401).json({
+        error: 'Verification challenge expired or invalid. Please sign in with your password again.',
+      });
     }
 
     const now = new Date();
     const nowIso = now.toISOString();
+    const envAdmin = getEnvAdminCredentials();
+    const envTotpSecret = getEnvAdminTotpSecret();
 
-    const outcome = await mutateDb((db) => {
-      const adminUser = db.users.find((u) => u.id === challenge.userId && u.role === 'admin' && u.active);
+    const outcome = await mutateDb(async (db) => {
+      let adminUser = db.users.find(
+        (u) => u.id === challenge.userId && u.role === 'admin' && u.active
+      );
+
+      // Rehydrate env-managed admin seamlessly on serverless cold starts
+      if (
+        !adminUser &&
+        envAdmin &&
+        envTotpSecret &&
+        normalizeEmail(challenge.email) === envAdmin.email
+      ) {
+        adminUser = await ensureEnvAdminUser(db, envAdmin, envTotpSecret, nowIso);
+      }
+
       if (!adminUser || !adminUser.totpEnabled || !adminUser.totpSecret) {
         return { error: 'Admin authenticator configuration not found.', status: 401 as const };
       }
@@ -762,7 +850,7 @@ export function createTrackerRouter(): express.Router {
 
       adminUser.lastLoginAt = nowIso;
       adminUser.updatedAt = nowIso;
-      const session = createAuthSession(db, adminUser.id, 'admin', now);
+      const session = createAuthSession(db, adminUser.id, 'admin', now, adminUser.email);
       return {
         status: 200 as const,
         token: session.token,
@@ -773,11 +861,9 @@ export function createTrackerRouter(): express.Router {
     });
 
     if ('error' in outcome) {
-      challenge.attempts += 1;
       return res.status(outcome.status).json({ error: outcome.error });
     }
 
-    pendingTotpChallenges.delete(challengeKey);
     clearRateLimit(rateKey);
     return res.json(outcome);
   });
@@ -817,7 +903,7 @@ export function createTrackerRouter(): express.Router {
       sweepStaleSessionsInPlace(mutableDb, now);
       const target = mutableDb.users.find((u) => u.id === employee.id)!;
       target.lastLoginAt = now.toISOString();
-      const session = createAuthSession(mutableDb, target.id, 'employee', now);
+      const session = createAuthSession(mutableDb, target.id, 'employee', now, target.email);
       return {
         token: session.token,
         expiresAt: session.expiresAt,
@@ -833,6 +919,15 @@ export function createTrackerRouter(): express.Router {
     const rawToken = extractBearerToken(req);
     if (rawToken) {
       const tokenHash = hashToken(rawToken);
+      const stateless = hasPersistentSigningSecret()
+        ? verifyStatelessToken<StatelessSessionPayload>(rawToken, 'session')
+        : null;
+      if (stateless?.sid) {
+        revokedStatelessSessionIds.add(stateless.sid);
+        if (revokedStatelessSessionIds.size > 5000) {
+          revokedStatelessSessionIds.clear();
+        }
+      }
       await mutateDb((db) => {
         db.authSessions = db.authSessions.filter((s) => s.tokenHash !== tokenHash);
       });
@@ -1968,7 +2063,6 @@ export function createTrackerRouter(): express.Router {
   });
 
   router.post('/admin/security/totp/reset-init', requireAuth, requireRole('admin'), standardJson, async (req: AuthenticatedRequest, res) => {
-    prunePendingAuthMaps();
     const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
     const currentTotpCode = req.body?.currentTotpCode;
 
@@ -2001,40 +2095,37 @@ export function createTrackerRouter(): express.Router {
     }
 
     const newSecret = generateTotpSecret();
-    const rawSetupToken = generateOpaqueToken();
-    const expiresAtMs = Date.now() + TRACKER_CONSTANTS.TOTP_SETUP_TTL_MS;
-
-    pendingAdminSetups.set(hashToken(rawSetupToken), {
-      email: adminUser.email,
-      name: adminUser.name,
-      passwordHash: adminUser.passwordHash,
-      totpSecret: newSecret,
-      expiresAtMs,
-      mode: 're_enroll',
-      targetAdminId: adminUser.id,
-    });
+    const signedSetup = signStatelessToken(
+      'admin_setup',
+      {
+        email: adminUser.email,
+        name: adminUser.name,
+        passwordHash: adminUser.passwordHash,
+        totpSecret: newSecret,
+        mode: 're_enroll',
+        targetAdminId: adminUser.id,
+      },
+      TRACKER_CONSTANTS.TOTP_SETUP_TTL_MS
+    );
 
     return res.json({
-      setupToken: rawSetupToken,
+      setupToken: signedSetup.token,
       adminEmail: adminUser.email,
       totpSecret: newSecret,
       totpSecretFormatted: formatTotpSecretForDisplay(newSecret),
       otpauthUri: buildOtpAuthUri(adminUser.email, newSecret),
       issuer: TRACKER_CONSTANTS.TOTP_ISSUER,
-      expiresAt: new Date(expiresAtMs).toISOString(),
+      expiresAt: signedSetup.expiresAt,
     });
   });
 
   router.post('/admin/security/totp/reset-confirm', requireAuth, requireRole('admin'), standardJson, async (req: AuthenticatedRequest, res) => {
-    prunePendingAuthMaps();
     const rawSetupToken = typeof req.body?.setupToken === 'string' ? req.body.setupToken.trim() : '';
     const newTotpCode = req.body?.totpCode;
 
-    const setupKey = hashToken(rawSetupToken);
-    const pending = pendingAdminSetups.get(setupKey);
-    if (!pending || pending.mode !== 're_enroll' || pending.targetAdminId !== req.trackerUser!.id || pending.expiresAtMs <= Date.now()) {
-      pendingAdminSetups.delete(setupKey);
-      return res.status(400).json({ error: 'Re-pairing session expired. Please start again.' });
+    const pending = verifyStatelessToken<PendingAdminSetup>(rawSetupToken, 'admin_setup');
+    if (!pending || pending.mode !== 're_enroll' || pending.targetAdminId !== req.trackerUser!.id) {
+      return res.status(400).json({ error: 'Re-pairing session expired or invalid. Please start again.' });
     }
 
     const check = verifyTotpCode(pending.totpSecret, newTotpCode, null, 1);
@@ -2054,7 +2145,6 @@ export function createTrackerRouter(): express.Router {
       return { user: sanitizeUser(adminUser), recoveryCodes: plainCodes };
     });
 
-    pendingAdminSetups.delete(setupKey);
     if (!outcome) {
       return res.status(404).json({ error: 'Admin account not found.' });
     }

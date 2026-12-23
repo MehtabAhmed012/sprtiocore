@@ -15,7 +15,13 @@ async function startServer() {
   });
 
   // Employee Work Tracker API (mounted before Vite middleware & SPA catch-all)
-  app.use('/api/tracker', createTrackerRouter());
+  app.use(
+    '/api/tracker',
+    createTrackerRouter({
+      Router: () => express.Router(),
+      json: (options) => express.json(options),
+    }) as unknown as express.RequestHandler
+  );
 
   // Explicitly serve /OfficialPDF with open framing headers for pdf iframes
   app.get([

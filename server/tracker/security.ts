@@ -344,3 +344,93 @@ export function generateRecoveryCodes(
   return { plainCodes, hashedCodes };
 }
 
+// =========================================================================
+// STATELESS HMAC-SHA256 SIGNED TOKENS (Multi-Instance / Serverless Safe)
+// =========================================================================
+
+let ephemeralSigningSecret: string | null = null;
+
+function getTokenSigningSecret(): string {
+  const envSecret = process.env.TRACKER_SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) {
+    return envSecret;
+  }
+  const envPass = process.env.TRACKER_ADMIN_PASSWORD?.trim();
+  if (envPass) {
+    // Deterministic across serverless instances when password is set in env
+    return crypto
+      .createHmac('sha256', envPass)
+      .update('spatiocore-tracker-signing-key-v1')
+      .digest('hex');
+  }
+  if (!ephemeralSigningSecret) {
+    ephemeralSigningSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralSigningSecret;
+}
+
+export function signStatelessToken(
+  purpose: string,
+  payload: Record<string, unknown>,
+  ttlMs: number
+): { token: string; expiresAt: string } {
+  const expiresAtMs = Date.now() + ttlMs;
+  const envelope = {
+    p: purpose,
+    exp: expiresAtMs,
+    d: payload,
+  };
+  const encoded = Buffer.from(JSON.stringify(envelope), 'utf-8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getTokenSigningSecret())
+    .update(encoded)
+    .digest('base64url');
+  return {
+    token: `${encoded}.${sig}`,
+    expiresAt: new Date(expiresAtMs).toISOString(),
+  };
+}
+
+export function verifyStatelessToken<T>(
+  rawToken: string,
+  expectedPurpose: string
+): T | null {
+  if (typeof rawToken !== 'string' || rawToken.length < 16 || rawToken.length > 8192) {
+    return null;
+  }
+  const dot = rawToken.indexOf('.');
+  if (dot <= 0 || dot === rawToken.length - 1) return null;
+
+  const encoded = rawToken.slice(0, dot);
+  const sig = rawToken.slice(dot + 1);
+  if (sig.includes('.')) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getTokenSigningSecret())
+    .update(encoded)
+    .digest('base64url');
+
+  if (!timingSafeEqualString(sig, expectedSig)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as {
+      p?: string;
+      exp?: number;
+      d?: T;
+    };
+    if (!parsed || parsed.p !== expectedPurpose) return null;
+    if (typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) return null;
+    return (parsed.d ?? null) as T | null;
+  } catch {
+    return null;
+  }
+}
+
+export function hasPersistentSigningSecret(): boolean {
+  const envSecret = process.env.TRACKER_SESSION_SECRET?.trim();
+  return Boolean((envSecret && envSecret.length >= 16) || process.env.TRACKER_ADMIN_PASSWORD?.trim());
+}
+
+
