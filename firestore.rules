@@ -1,12 +1,15 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // Safety net
+
+    // Global default-deny safety net
     match /{document=**} {
       allow read, write: if false;
     }
 
+    // -----------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -----------------------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
     }
@@ -15,52 +18,536 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isBootstrapAdmin() {
-      return isSignedIn() && request.auth.token.email == 'mehtabahmed.isb@gmail.com';
-    }
-
-    function hasRole(role) {
-      return isSignedIn() && 
-             exists(/databases/$(database)/documents/roles/$(request.auth.uid)) && 
-             get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role == role;
-    }
-
-    function isAdmin() {
-      return isBootstrapAdmin() || hasRole('admin');
-    }
-
-    function isEditor() {
-      return isAdmin() || hasRole('editor');
-    }
-
     function incoming() {
       return request.resource.data;
     }
 
-    // Inquiries, Quotes, Subscriptions
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalStringOrNull(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumberOrNull(data, field) {
+      return !(field in data) || data[field] == null || data[field] is number;
+    }
+
+    function isBootstrapAdmin() {
+      return isEmailVerified() && request.auth.token.email.lower() in [
+        'mehtabahmed.isb@gmail.com',
+        'spatiocoretech@outlook.com'
+      ];
+    }
+
+    function hasCmsRole(role) {
+      return isEmailVerified() &&
+        exists(/databases/$(database)/documents/roles/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role == role;
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || hasCmsRole('admin');
+    }
+
+    function isEditor() {
+      return isAdmin() || hasCmsRole('editor');
+    }
+
+    function currentEmailHash() {
+      return hashing.sha256(request.auth.token.email.lower().toUtf8()).toHexString().lower();
+    }
+
+    function isTrackerAdmin() {
+      return isBootstrapAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/tracker_users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/tracker_users/$(request.auth.uid)).data.role == 'admin' &&
+        get(/databases/$(database)/documents/tracker_users/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isTrackerEmployee() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/tracker_users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/tracker_users/$(request.auth.uid)).data.role == 'employee' &&
+        get(/databases/$(database)/documents/tracker_users/$(request.auth.uid)).data.active == true;
+    }
+
+    function hasActiveInviteForRole(role) {
+      return isEmailVerified() &&
+        request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/tracker_invites/$(currentEmailHash())) &&
+        get(/databases/$(database)/documents/tracker_invites/$(currentEmailHash())).data.active == true &&
+        get(/databases/$(database)/documents/tracker_invites/$(currentEmailHash())).data.role == role;
+    }
+
+    // -----------------------------------------------------------------------
+    // Validation Blueprints
+    // -----------------------------------------------------------------------
+    function isValidInquiry(data) {
+      return data.keys().hasAll(['email', 'message']) &&
+        data.keys().hasOnly(['name', 'fullName', 'email', 'phone', 'organization', 'service', 'message', 'createdAt']) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 5000 &&
+        isOptionalStringOrNull(data, 'name', 120) &&
+        isOptionalStringOrNull(data, 'fullName', 120) &&
+        isOptionalStringOrNull(data, 'phone', 40) &&
+        isOptionalStringOrNull(data, 'organization', 120) &&
+        isOptionalStringOrNull(data, 'service', 120);
+    }
+
+    function isValidQuote(data) {
+      return data.keys().hasAll(['email']) &&
+        data.keys().hasOnly(['name', 'fullName', 'email', 'phone', 'organization', 'service', 'projectType', 'budget', 'timeline', 'details', 'message', 'createdAt']) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        isOptionalStringOrNull(data, 'name', 120) &&
+        isOptionalStringOrNull(data, 'fullName', 120) &&
+        isOptionalStringOrNull(data, 'phone', 40) &&
+        isOptionalStringOrNull(data, 'organization', 120) &&
+        isOptionalStringOrNull(data, 'service', 120) &&
+        isOptionalStringOrNull(data, 'projectType', 120) &&
+        isOptionalStringOrNull(data, 'budget', 80) &&
+        isOptionalStringOrNull(data, 'timeline', 80) &&
+        isOptionalStringOrNull(data, 'details', 5000) &&
+        isOptionalStringOrNull(data, 'message', 5000);
+    }
+
+    function isValidSubscription(data) {
+      return data.keys().hasAll(['email']) &&
+        data.keys().hasOnly(['email', 'createdAt']) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160;
+    }
+
+    function isValidBlogPost(data) {
+      return data.keys().hasAll(['title', 'excerpt', 'content', 'category', 'status']) &&
+        data.keys().hasOnly(['title', 'slug', 'excerpt', 'content', 'category', 'image', 'author', 'date', 'isOfficial', 'status', 'createdAt']) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.excerpt is string && data.excerpt.size() <= 1000 &&
+        data.content is string && data.content.size() <= 200000 &&
+        data.category is string && data.category.size() <= 80 &&
+        data.status in ['draft', 'published'] &&
+        isOptionalStringOrNull(data, 'slug', 200) &&
+        isOptionalStringOrNull(data, 'image', 1000) &&
+        isOptionalStringOrNull(data, 'author', 120) &&
+        isOptionalStringOrNull(data, 'date', 60) &&
+        (!('isOfficial' in data) || data.isOfficial is bool);
+    }
+
+    function isValidTrackerUser(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'department', 'jobTitle', 'role', 'active', 'totpEnabled', 'consentAccepted', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'username', 'email', 'name', 'department', 'jobTitle', 'role', 'active', 'totpEnabled', 'recoveryCodesRemaining', 'consentAccepted', 'consentAcceptedAt', 'consentVersion', 'lastLoginAt', 'lastActiveAt', 'lastAuthProvider', 'authenticatorVerifiedAt', 'sessionExpiresAt', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId &&
+        isOptionalStringOrNull(data, 'username', 40) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.department is string && data.department.size() >= 1 && data.department.size() <= 80 &&
+        data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 80 &&
+        data.role in ['admin', 'employee'] &&
+        data.active is bool &&
+        data.totpEnabled is bool &&
+        data.consentAccepted is bool &&
+        isOptionalNumberOrNull(data, 'recoveryCodesRemaining') &&
+        isOptionalStringOrNull(data, 'consentAcceptedAt', 40) &&
+        isOptionalStringOrNull(data, 'consentVersion', 40) &&
+        isOptionalStringOrNull(data, 'lastLoginAt', 40) &&
+        isOptionalStringOrNull(data, 'lastActiveAt', 40) &&
+        (!('lastAuthProvider' in data) || data.lastAuthProvider == null || data.lastAuthProvider in ['google', 'microsoft', 'password']) &&
+        isOptionalStringOrNull(data, 'authenticatorVerifiedAt', 40) &&
+        isOptionalStringOrNull(data, 'sessionExpiresAt', 40);
+    }
+
+    function isValidTrackerSecurity(data, userId) {
+      return data.keys().hasAll(['uid', 'totpEnabled', 'totpSecret', 'recoveryCodeHashes', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'totpEnabled', 'totpSecret', 'totpLastUsedStep', 'recoveryCodeHashes', 'setupAt', 'lastVerifiedAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId &&
+        data.totpEnabled is bool &&
+        data.totpSecret is string && data.totpSecret.size() >= 16 && data.totpSecret.size() <= 64 &&
+        data.totpSecret.matches('^[A-Z2-7]+$') &&
+        isOptionalNumberOrNull(data, 'totpLastUsedStep') &&
+        isOptionalStringOrNull(data, 'setupAt', 40) &&
+        isOptionalStringOrNull(data, 'lastVerifiedAt', 40) &&
+        data.recoveryCodeHashes is list && data.recoveryCodeHashes.size() <= 8 &&
+        (data.recoveryCodeHashes.size() == 0 || (data.recoveryCodeHashes[0] is string && data.recoveryCodeHashes[0].size() == 64));
+    }
+
+    function isValidTrackerLoginLog(data, userId, logId) {
+      return data.keys().hasAll(['id', 'uid', 'email', 'provider', 'event', 'authenticatorVerified', 'sessionExpiresAt', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'uid', 'email', 'provider', 'event', 'authenticatorVerified', 'sessionExpiresAt', 'userAgent', 'createdAt']) &&
+        data.id is string && data.id == logId &&
+        data.uid is string && data.uid == userId &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.provider in ['google', 'microsoft', 'password'] &&
+        data.event in ['login_verified', 'authenticator_setup', 'recovery_code_login', 'session_resumed'] &&
+        data.authenticatorVerified is bool &&
+        data.sessionExpiresAt is string && data.sessionExpiresAt.size() <= 40 &&
+        isOptionalStringOrNull(data, 'userAgent', 240);
+    }
+
+    function isValidTrackerInvite(data, emailHash) {
+      return data.keys().hasAll(['emailHash', 'email', 'name', 'department', 'jobTitle', 'role', 'active', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['emailHash', 'email', 'name', 'department', 'jobTitle', 'role', 'active', 'invitedBy', 'claimedByUid', 'createdAt', 'updatedAt']) &&
+        data.emailHash is string && data.emailHash == emailHash && data.emailHash.matches('^[a-f0-9]{64}$') &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.department is string && data.department.size() >= 1 && data.department.size() <= 80 &&
+        data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 80 &&
+        data.role in ['admin', 'employee'] &&
+        data.active is bool &&
+        data.invitedBy is string && data.invitedBy.size() >= 4 && data.invitedBy.size() <= 128 &&
+        isOptionalStringOrNull(data, 'claimedByUid', 128);
+    }
+
+    function isValidTrackerSession(data, sessionId) {
+      return data.keys().hasAll(['id', 'employeeId', 'datePkt', 'status', 'startedAt', 'lastHeartbeatAt', 'totalWorkSeconds', 'totalBreakSeconds', 'sharingActive', 'sharingGapCount', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'employeeId', 'employeeName', 'employeeEmail', 'department', 'datePkt', 'status', 'startedAt', 'stoppedAt', 'lastHeartbeatAt', 'currentSegmentStartAt', 'totalWorkSeconds', 'totalBreakSeconds', 'stopReason', 'sharingActive', 'sharingGapStartedAt', 'sharingGapCount', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == sessionId &&
+        data.employeeId is string && data.employeeId.size() >= 4 && data.employeeId.size() <= 128 &&
+        isOptionalStringOrNull(data, 'employeeName', 80) &&
+        isOptionalStringOrNull(data, 'employeeEmail', 160) &&
+        isOptionalStringOrNull(data, 'department', 80) &&
+        data.datePkt is string && data.datePkt.size() == 10 && data.datePkt.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.status in ['working', 'on_break', 'stopped'] &&
+        data.startedAt is string && data.startedAt.size() <= 40 &&
+        isOptionalStringOrNull(data, 'stoppedAt', 40) &&
+        data.lastHeartbeatAt is string && data.lastHeartbeatAt.size() <= 40 &&
+        isOptionalStringOrNull(data, 'currentSegmentStartAt', 40) &&
+        data.totalWorkSeconds is number && data.totalWorkSeconds >= 0 && data.totalWorkSeconds <= 172800 &&
+        data.totalBreakSeconds is number && data.totalBreakSeconds >= 0 && data.totalBreakSeconds <= 172800 &&
+        (!('stopReason' in data) || data.stopReason == null || data.stopReason in ['manual', 'timeout', 'admin_deactivated', 'admin_reset']) &&
+        data.sharingActive is bool &&
+        isOptionalStringOrNull(data, 'sharingGapStartedAt', 40) &&
+        data.sharingGapCount is number && data.sharingGapCount >= 0 && data.sharingGapCount <= 10000;
+    }
+
+    function isValidTrackerEvent(data, eventId) {
+      return data.keys().hasAll(['id', 'sessionId', 'employeeId', 'datePkt', 'type', 'timestamp', 'note', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'sessionId', 'employeeId', 'datePkt', 'type', 'timestamp', 'note', 'screenshotId', 'gapSeconds', 'createdAt']) &&
+        data.id is string && data.id == eventId &&
+        data.sessionId is string && data.sessionId.size() >= 4 && data.sessionId.size() <= 128 &&
+        data.employeeId is string && data.employeeId.size() >= 4 && data.employeeId.size() <= 128 &&
+        data.datePkt is string && data.datePkt.size() == 10 && data.datePkt.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.type in ['start_work', 'break_start', 'resume_work', 'stop_work', 'auto_stop_timeout', 'sharing_gap_start', 'sharing_gap_end', 'consent_accepted', 'browser_disconnect'] &&
+        data.timestamp is string && data.timestamp.size() <= 40 &&
+        data.note is string && data.note.size() <= 300 &&
+        isOptionalStringOrNull(data, 'screenshotId', 128) &&
+        isOptionalNumberOrNull(data, 'gapSeconds');
+    }
+
+    function isValidTrackerScreenshot(data, screenshotId) {
+      return data.keys().hasAll(['id', 'employeeId', 'sessionId', 'eventType', 'datePkt', 'capturedAt', 'storageBackend', 'storagePath', 'mimeType', 'sizeBytes', 'width', 'height', 'expiresAt', 'deleted', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'employeeId', 'sessionId', 'eventId', 'eventType', 'datePkt', 'capturedAt', 'storageBackend', 'storagePath', 'downloadUrl', 'mimeType', 'sizeBytes', 'width', 'height', 'expiresAt', 'deleted', 'deletedAt', 'createdAt']) &&
+        data.id is string && data.id == screenshotId &&
+        data.employeeId is string && data.employeeId.size() >= 4 && data.employeeId.size() <= 128 &&
+        data.sessionId is string && data.sessionId.size() >= 4 && data.sessionId.size() <= 128 &&
+        isOptionalStringOrNull(data, 'eventId', 128) &&
+        data.eventType in ['start_work', 'break_start', 'resume_work', 'stop_work'] &&
+        data.datePkt is string && data.datePkt.size() == 10 && data.datePkt.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.capturedAt is string && data.capturedAt.size() <= 40 &&
+        data.storageBackend in ['firebase_storage', 'server_private', 'none'] &&
+        data.storagePath is string && data.storagePath.size() <= 256 &&
+        isOptionalStringOrNull(data, 'downloadUrl', 1024) &&
+        data.mimeType in ['image/webp', 'image/jpeg'] &&
+        data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 3000000 &&
+        data.width is number && data.width >= 0 && data.width <= 10000 &&
+        data.height is number && data.height >= 0 && data.height <= 10000 &&
+        data.expiresAt is string && data.expiresAt.size() <= 40 &&
+        data.deleted is bool &&
+        isOptionalStringOrNull(data, 'deletedAt', 40);
+    }
+
+    function isValidTrackerConfig(data) {
+      return data.keys().hasAll(['screenshotRetentionDays', 'inactivityTimeoutMinutes', 'consentVersion', 'updatedAt']) &&
+        data.keys().hasOnly(['screenshotRetentionDays', 'inactivityTimeoutMinutes', 'consentVersion', 'lastCleanupAt', 'lastCleanupDeletedCount', 'updatedAt']) &&
+        data.screenshotRetentionDays is number && data.screenshotRetentionDays >= 1 && data.screenshotRetentionDays <= 365 &&
+        data.inactivityTimeoutMinutes is number && data.inactivityTimeoutMinutes >= 2 && data.inactivityTimeoutMinutes <= 60 &&
+        data.consentVersion is string && data.consentVersion.size() >= 1 && data.consentVersion.size() <= 40 &&
+        isOptionalStringOrNull(data, 'lastCleanupAt', 40) &&
+        isOptionalNumberOrNull(data, 'lastCleanupDeletedCount');
+    }
+
+    // -----------------------------------------------------------------------
+    // Existing Website Collections (Preserved & Hardened)
+    // -----------------------------------------------------------------------
     match /inquiries/{id} {
-      allow create: if true; // Basic pass for now to ensure app works, will harden after compile fix
-      allow read: if isAdmin();
+      allow create: if isValidId(id) && isValidInquiry(incoming());
+      allow get: if isValidId(id) && isAdmin();
+      allow list: if isAdmin();
+      allow update, delete: if isValidId(id) && isAdmin();
     }
+
     match /quotes/{id} {
-      allow create: if true;
-      allow read: if isAdmin();
+      allow create: if isValidId(id) && isValidQuote(incoming());
+      allow get: if isValidId(id) && isAdmin();
+      allow list: if isAdmin();
+      allow update, delete: if isValidId(id) && isAdmin();
     }
+
     match /subscriptions/{id} {
-      allow create: if true;
-      allow read: if isAdmin();
+      allow create: if isValidId(id) && isValidSubscription(incoming());
+      allow get: if isValidId(id) && isAdmin();
+      allow list: if isAdmin();
+      allow update, delete: if isValidId(id) && isAdmin();
     }
 
-    // Blog Posts
     match /blog_posts/{id} {
-      allow read: if true;
-      allow create, update, delete: if isEditor();
+      allow get: if isValidId(id);
+      allow list: if true;
+      allow create: if isValidId(id) && isEditor() && isValidBlogPost(incoming());
+      allow update: if isValidId(id) && isEditor() && isValidBlogPost(incoming());
+      allow delete: if isValidId(id) && isEditor();
     }
 
-    // Roles
     match /roles/{userId} {
-      allow read: if isSignedIn() && request.auth.uid == userId;
-      allow write: if isAdmin();
+      allow get: if isValidId(userId) && ((isSignedIn() && request.auth.uid == userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(userId) && isAdmin() &&
+        incoming().keys().hasAll(['role']) &&
+        incoming().keys().hasOnly(['role']) &&
+        incoming().role in ['admin', 'editor'];
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // -----------------------------------------------------------------------
+    // Work Tracker Collections (Firebase Auth + Firestore Source of Truth)
+    // -----------------------------------------------------------------------
+    match /tracker_users/{userId} {
+      allow get: if isValidId(userId) && (
+        (isSignedIn() && request.auth.uid == userId) ||
+        isTrackerAdmin()
+      );
+      allow list: if isTrackerAdmin();
+      allow create: if isValidId(userId) &&
+        isValidTrackerUser(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (isBootstrapAdmin() && request.auth.uid == userId && incoming().role == 'admin' && incoming().active == true) ||
+          isTrackerAdmin() ||
+          (isEmailVerified() && request.auth.uid == userId && hasActiveInviteForRole(incoming().role) && incoming().active == true && incoming().email.lower() == request.auth.token.email.lower())
+        );
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidTrackerUser(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isTrackerAdmin() ||
+          (
+            request.auth.uid == userId &&
+            incoming().role == existing().role &&
+            incoming().active == existing().active &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'department',
+              'jobTitle',
+              'totpEnabled',
+              'recoveryCodesRemaining',
+              'consentAccepted',
+              'consentAcceptedAt',
+              'consentVersion',
+              'lastLoginAt',
+              'lastActiveAt',
+              'lastAuthProvider',
+              'authenticatorVerifiedAt',
+              'sessionExpiresAt',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(userId) && isTrackerAdmin();
+
+      // Strictly owner-only 2FA TOTP secret & recovery code hashes
+      match /private/security {
+        allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          request.auth.uid == userId &&
+          isValidTrackerSecurity(incoming(), userId) &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/tracker_users/$(userId));
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          request.auth.uid == userId &&
+          isValidTrackerSecurity(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'totpEnabled',
+            'totpSecret',
+            'totpLastUsedStep',
+            'recoveryCodeHashes',
+            'setupAt',
+            'lastVerifiedAt',
+            'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      }
+
+      // Append-only login & authenticator verification history
+      match /login_logs/{logId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(logId) && (
+          request.auth.uid == userId ||
+          isTrackerAdmin()
+        );
+        allow list: if isSignedIn() && (
+          existing().uid == request.auth.uid ||
+          isTrackerAdmin()
+        );
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(logId) &&
+          request.auth.uid == userId &&
+          isValidTrackerLoginLog(incoming(), userId, logId) &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/tracker_users/$(userId));
+        allow update, delete: if false;
+      }
+    }
+
+    match /tracker_invites/{emailHash} {
+      allow get: if isEmailVerified() && isValidId(emailHash) && (
+        emailHash == currentEmailHash() ||
+        isTrackerAdmin()
+      );
+      allow list: if isTrackerAdmin();
+      allow create: if isTrackerAdmin() &&
+        isValidId(emailHash) &&
+        isValidTrackerInvite(incoming(), emailHash) &&
+        incoming().invitedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isEmailVerified() &&
+        isValidId(emailHash) &&
+        isValidTrackerInvite(incoming(), emailHash) &&
+        incoming().emailHash == existing().emailHash &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isTrackerAdmin() ||
+          (
+            emailHash == currentEmailHash() &&
+            incoming().role == existing().role &&
+            incoming().active == existing().active &&
+            incoming().invitedBy == existing().invitedBy &&
+            incoming().claimedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['claimedByUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isTrackerAdmin() && isValidId(emailHash);
+    }
+
+    match /tracker_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (
+        (isSignedIn() && existing().employeeId == request.auth.uid) ||
+        isTrackerAdmin()
+      );
+      allow list: if (isSignedIn() && existing().employeeId == request.auth.uid) || isTrackerAdmin();
+      allow create: if isTrackerEmployee() &&
+        isValidId(sessionId) &&
+        isValidTrackerSession(incoming(), sessionId) &&
+        incoming().employeeId == request.auth.uid &&
+        incoming().status == 'working' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(sessionId) &&
+        isValidTrackerSession(incoming(), sessionId) &&
+        incoming().id == existing().id &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isTrackerAdmin() ||
+          (
+            existing().employeeId == request.auth.uid &&
+            existing().status != 'stopped' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'stoppedAt',
+              'lastHeartbeatAt',
+              'currentSegmentStartAt',
+              'totalWorkSeconds',
+              'totalBreakSeconds',
+              'stopReason',
+              'sharingActive',
+              'sharingGapStartedAt',
+              'sharingGapCount',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isTrackerAdmin() && isValidId(sessionId);
+    }
+
+    match /tracker_events/{eventId} {
+      allow get: if isValidId(eventId) && (
+        (isSignedIn() && existing().employeeId == request.auth.uid) ||
+        isTrackerAdmin()
+      );
+      allow list: if (isSignedIn() && existing().employeeId == request.auth.uid) || isTrackerAdmin();
+      allow create: if isSignedIn() &&
+        isValidId(eventId) &&
+        isValidTrackerEvent(incoming(), eventId) &&
+        incoming().employeeId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (isTrackerEmployee() || isTrackerAdmin());
+      allow update: if isSignedIn() &&
+        isValidId(eventId) &&
+        isValidTrackerEvent(incoming(), eventId) &&
+        incoming().id == existing().id &&
+        incoming().sessionId == existing().sessionId &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          isTrackerAdmin() ||
+          (
+            existing().employeeId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['screenshotId'])
+          )
+        );
+      allow delete: if isTrackerAdmin() && isValidId(eventId);
+    }
+
+    match /tracker_screenshots/{screenshotId} {
+      allow get: if isValidId(screenshotId) && (
+        (isSignedIn() && existing().employeeId == request.auth.uid) ||
+        isTrackerAdmin()
+      );
+      allow list: if (isSignedIn() && existing().employeeId == request.auth.uid) || isTrackerAdmin();
+      allow create: if isTrackerEmployee() &&
+        isValidId(screenshotId) &&
+        isValidTrackerScreenshot(incoming(), screenshotId) &&
+        incoming().employeeId == request.auth.uid &&
+        incoming().deleted == false &&
+        incoming().createdAt == request.time;
+      allow update: if isTrackerAdmin() &&
+        isValidId(screenshotId) &&
+        isValidTrackerScreenshot(incoming(), screenshotId) &&
+        incoming().id == existing().id &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'deletedAt', 'expiresAt']);
+      allow delete: if isTrackerAdmin() && isValidId(screenshotId);
+    }
+
+    match /tracker_config/{configId} {
+      allow get: if isValidId(configId) && configId == 'main' && isSignedIn();
+      allow list: if isTrackerAdmin();
+      allow create, update: if isTrackerAdmin() &&
+        isValidId(configId) &&
+        configId == 'main' &&
+        isValidTrackerConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
     }
   }
 }

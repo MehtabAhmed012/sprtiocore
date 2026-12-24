@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Users,
   Activity,
@@ -33,12 +34,67 @@ import {
   Smartphone,
   Copy,
   Check,
-  ArrowLeft,
+  LogOut,
+  ShieldAlert,
+  User as UserIcon,
+  PauseCircle,
+  PlayCircle,
+  Camera,
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import TrackerShell from './TrackerShell';
 import { PrivateScreenshotThumb, ScreenshotLightbox } from './ScreenshotLightbox';
-import { downloadAttendanceCsv, trackerFetch, TrackerApiError } from '../../lib/trackerApi';
+import {
+  auth,
+  detectAuthProvider,
+  formatFriendlyAuthError,
+  isTotpVerifiedForSession,
+  linkPasswordToCurrentUser,
+  loginWithGoogle,
+  loginWithMicrosoft,
+  loginWithUsernameOrEmail,
+  logout,
+  onAuthStateChanged,
+  saveTotpVerifiedSession,
+  sendAdminVerificationEmail,
+  sendResetPassword,
+  verifyEmailActionCode,
+  type User,
+} from '../../lib/firebase';
+import {
+  BOOTSTRAP_ADMIN_EMAILS,
+  clearPrivateScreenshotCache,
+  createOrClaimTrackerUserProfile,
+  createOrUpdateTrackerInvite,
+  createTrackerAccountByAdmin,
+  deleteScreenshotByAdmin,
+  deleteTrackerInvite,
+  exportReportsToCsv,
+  fetchAdminEmployeesAndInvites,
+  fetchAdminReports,
+  fetchCurrentTrackerProfile,
+  fetchMyLoginLogs,
+  fetchTrackerConfig,
+  isBootstrapAdminEmail,
+  recordLoginEvent,
+  runExpiredScreenshotCleanup,
+  saveTrackerConfig,
+  saveUserSecurityConfig,
+  subscribeTrackerOverview,
+  toggleTrackerInviteActive,
+  touchActiveSession,
+  updateTrackerUserByAdmin,
+  updateUserSecurityAfterVerify,
+  type TrackerSecurityRecord,
+} from '../../lib/trackerFirestore';
+import {
+  buildOtpAuthUri,
+  formatTotpSecretForDisplay,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
+  verifyTotpCode,
+} from '../../lib/trackerTotp';
 import {
   formatBytes,
   formatClockTimer,
@@ -47,18 +103,32 @@ import {
   formatPktDateTime,
   formatPktTimeOnly,
   getCurrentPktDateInput,
-  getEventLabel,
 } from '../../lib/trackerTime';
 import type {
   AdminLiveStatus,
   AdminOverviewDTO,
   AdminReportsDTO,
   ScreenshotMetaDTO,
+  TrackerInviteDTO,
+  TrackerLoginLogDTO,
   TrackerSettingsDTO,
   TrackerUserDTO,
+  TrackerUserRole,
 } from '../../types/tracker';
 
 type AdminTab = 'dashboard' | 'employees' | 'reports' | 'settings';
+
+type AdminAuthGate =
+  | 'initializing'
+  | 'signed_out'
+  | 'verify_email'
+  | 'profile_setup'
+  | 'totp_setup'
+  | 'totp_verify'
+  | 'authorized'
+  | 'not_invited'
+  | 'wrong_role'
+  | 'deactivated';
 
 const LIVE_STATUS_STYLES: Record<AdminLiveStatus, { label: string; badgeClass: string; dotClass: string }> = {
   working: {
@@ -79,92 +149,78 @@ const LIVE_STATUS_STYLES: Record<AdminLiveStatus, { label: string; badgeClass: s
 };
 
 export default function AdminTrackerPage() {
-  // Admin auth token strictly held in React memory (never localStorage/sessionStorage)
-  const [token, setToken] = useState<string | null>(null);
+  const [authGate, setAuthGate] = useState<AdminAuthGate>('initializing');
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [adminUser, setAdminUser] = useState<TrackerUserDTO | null>(null);
+  const [securityRecord, setSecurityRecord] = useState<TrackerSecurityRecord | null>(null);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
 
-  // Admin bootstrap status
-  const [checkingStatus, setCheckingStatus] = useState(true);
-  const [setupRequired, setSetupRequired] = useState(false);
-  const [totpSetupRequired, setTotpSetupRequired] = useState(false);
-  const [adminEmail, setAdminEmail] = useState('');
-  const [emailLocked, setEmailLocked] = useState(false);
-  const [storageMode, setStorageMode] = useState<'persistent' | 'ephemeral'>('persistent');
-  const [hasPersistentSecret, setHasPersistentSecret] = useState(true);
-  const [envConfigured, setEnvConfigured] = useState(false);
-  const [envTotpConfigured, setEnvTotpConfigured] = useState(false);
-
-  // Login / Setup forms
-  const [setupName, setSetupName] = useState('');
-  const [authPassword, setAuthPassword] = useState('');
-  const [authConfirmPassword, setAuthConfirmPassword] = useState('');
-  const [authSubmitting, setAuthSubmitting] = useState(false);
+  // Login form state
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState<'google' | 'microsoft' | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authInfo, setAuthInfo] = useState<string | null>(null);
 
-  // Two-Factor (Google / Microsoft Authenticator) state
-  const [totpEnrollment, setTotpEnrollment] = useState<{
-    setupToken: string;
-    adminEmail: string;
-    totpSecret: string;
-    totpSecretFormatted: string;
-    otpauthUri: string;
-    issuer: string;
-  } | null>(null);
-  const [totpChallenge, setTotpChallenge] = useState<{
-    challengeToken: string;
-    adminEmail: string;
-  } | null>(null);
+  // Email verification state
+  const [verifyLinkInput, setVerifyLinkInput] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+
+  // Profile setup state
+  const [pendingInvite, setPendingInvite] = useState<TrackerInviteDTO | null>(null);
+  const [setupName, setSetupName] = useState('');
+  const [setupDept, setSetupDept] = useState('Administration');
+  const [setupTitle, setSetupTitle] = useState('System Administrator');
+  const [setupBusy, setSetupBusy] = useState(false);
+
+  // Mandatory TOTP setup & verify state
+  const [mandatorySetupSecret, setMandatorySetupSecret] = useState<string | null>(null);
+  const [mandatorySetupCode, setMandatorySetupCode] = useState('');
+  const [mandatoryRecoveryCodes, setMandatoryRecoveryCodes] = useState<string[] | null>(null);
+  const [mandatorySetupBusy, setMandatorySetupBusy] = useState(false);
   const [totpCodeInput, setTotpCodeInput] = useState('');
-  const [useRecoveryCodeMode, setUseRecoveryCodeMode] = useState(false);
-  const [pendingRecoveryCodes, setPendingRecoveryCodes] = useState<string[] | null>(null);
-  const [pendingSessionAfterCodes, setPendingSessionAfterCodes] = useState<{
-    token: string;
-    user: TrackerUserDTO;
-    serverTime: string;
-  } | null>(null);
-  const [copiedKey, setCopiedKey] = useState(false);
-  const [copiedCodes, setCopiedCodes] = useState(false);
-
-  // Settings tab 2FA management state
-  const [regenCodeInput, setRegenCodeInput] = useState('');
-  const [regenLoading, setRegenLoading] = useState(false);
-  const [reEnrollPassword, setReEnrollPassword] = useState('');
-  const [reEnrollCurrentCode, setReEnrollCurrentCode] = useState('');
-  const [reEnrollData, setReEnrollData] = useState<{
-    setupToken: string;
-    totpSecret: string;
-    totpSecretFormatted: string;
-    otpauthUri: string;
-  } | null>(null);
-  const [reEnrollNewCode, setReEnrollNewCode] = useState('');
-  const [reEnrollBusy, setReEnrollBusy] = useState(false);
+  const [useRecoveryMode, setUseRecoveryMode] = useState(false);
+  const [totpBusy, setTotpBusy] = useState(false);
 
   // Navigation & Global notices
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Dashboard state
+  // Live Dashboard state
   const [overview, setOverview] = useState<AdminOverviewDTO | null>(null);
-  const [loadingOverview, setLoadingOverview] = useState(false);
-  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
 
-  // Employees tab state
+  // Employees & Invites state
   const [employees, setEmployees] = useState<TrackerUserDTO[]>([]);
+  const [invites, setInvites] = useState<TrackerInviteDTO[]>([]);
   const [loadingEmployees, setLoadingEmployees] = useState(false);
-  const [showAddModal, setShowAddModal] = useState(false);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showInviteModal, setShowInviteModal] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<TrackerUserDTO | null>(null);
-  const [resetPasswordEmployee, setResetPasswordEmployee] = useState<TrackerUserDTO | null>(null);
   const [confirmToggleId, setConfirmToggleId] = useState<string | null>(null);
   const [empFormSubmitting, setEmpFormSubmitting] = useState(false);
-  const [empForm, setEmpForm] = useState({
+  const [createForm, setCreateForm] = useState({
+    name: '',
+    usernameOrEmail: '',
+    password: '',
+    department: 'GIS & Operations',
+    jobTitle: 'GIS Analyst',
+    role: 'employee' as TrackerUserRole,
+  });
+  const [inviteForm, setInviteForm] = useState({
     name: '',
     email: '',
     department: 'GIS & Operations',
     jobTitle: 'GIS Analyst',
-    password: '',
+    role: 'employee' as TrackerUserRole,
   });
-  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [editForm, setEditForm] = useState({
+    name: '',
+    department: '',
+    jobTitle: '',
+  });
 
   // Reports tab state
   const todayDefault = getCurrentPktDateInput(serverOffsetMs);
@@ -173,7 +229,6 @@ export default function AdminTrackerPage() {
   const [reportEndDate, setReportEndDate] = useState<string>(todayDefault);
   const [reports, setReports] = useState<AdminReportsDTO | null>(null);
   const [loadingReports, setLoadingReports] = useState(false);
-  const [exportingCsv, setExportingCsv] = useState(false);
 
   // Lightbox state
   const [lightboxShot, setLightboxShot] = useState<{
@@ -182,12 +237,32 @@ export default function AdminTrackerPage() {
     employeeName: string;
   } | null>(null);
 
-  // Settings state
+  // Settings & Security state
   const [settings, setSettings] = useState<TrackerSettingsDTO | null>(null);
   const [retentionDaysInput, setRetentionDaysInput] = useState<number>(30);
   const [timeoutMinutesInput, setTimeoutMinutesInput] = useState<number>(5);
   const [savingSettings, setSavingSettings] = useState(false);
   const [cleaningUp, setCleaningUp] = useState(false);
+  const [linkPasswordInput, setLinkPasswordInput] = useState('');
+  const [linkingPassword, setLinkingPassword] = useState(false);
+
+  // 2FA re-pairing state in Settings & login audit logs
+  const [totpEnrollSecret, setTotpEnrollSecret] = useState<string | null>(null);
+  const [totpEnrollCode, setTotpEnrollCode] = useState('');
+  const [totpEnrollBusy, setTotpEnrollBusy] = useState(false);
+  const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[] | null>(null);
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedCodes, setCopiedCodes] = useState(false);
+  const [loginLogs, setLoginLogs] = useState<TrackerLoginLogDTO[]>([]);
+  const [loadingLoginLogs, setLoadingLoginLogs] = useState(false);
+
+  const isFreshLoginRef = useRef(false);
+  const totpPassedForUidRef = useRef<string | null>(null);
+  const settingsInitializedRef = useRef(false);
+  const lastActivityUiUpdateRef = useRef(0);
+  const employeesLoadedRef = useRef(false);
+  const reportsLoadedRef = useRef(false);
+  const logsLoadedRef = useRef(false);
 
   const showNotice = useCallback((type: 'success' | 'error', text: string) => {
     setNotice({ type, text });
@@ -204,492 +279,627 @@ export default function AdminTrackerPage() {
     }
   }, []);
 
-  const handleAuthExpiry = useCallback((err: unknown) => {
-    if (err instanceof TrackerApiError && (err.status === 401 || err.status === 403)) {
-      setToken(null);
-      setAdminUser(null);
-      setAuthError(err.message);
-      return true;
+  // Resend cooldown countdown (single interval while active)
+  const cooldownActive = resendCooldown > 0;
+  useEffect(() => {
+    if (!cooldownActive) return;
+    const id = window.setInterval(() => {
+      setResendCooldown((c) => (c <= 1 ? 0 : c - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [cooldownActive]);
+
+  const resolveFirebaseAdmin = useCallback(async (fbUser: User, freshLogin: boolean) => {
+    const email = (fbUser.email || '').trim().toLowerCase();
+    const isSyntheticUsername = email.endsWith('@tracker.spatiocoretech.com');
+
+    // If this is a real email (especially bootstrap admin) and unverified, reload & refresh token claims first
+    if (!isSyntheticUsername && isBootstrapAdminEmail(email) && !fbUser.emailVerified) {
+      await fbUser.reload().catch(() => {});
+      await fbUser.getIdTokenResult(true).catch(() => null);
+      if (!auth.currentUser?.emailVerified) {
+        setAuthGate('verify_email');
+        return;
+      }
     }
-    return false;
+
+    const res = await fetchCurrentTrackerProfile(fbUser, { isFreshLogin: freshLogin });
+    if (res.status === 'session_expired') {
+      await logout();
+      setAdminUser(null);
+      setSecurityRecord(null);
+      setAuthGate('signed_out');
+      setAuthError('Your saved login expired after 7 days of inactivity. Please sign in again.');
+      return;
+    }
+    if (res.status === 'deactivated') {
+      setAdminUser(res.user);
+      setAuthGate('deactivated');
+      return;
+    }
+    if (res.status === 'needs_profile_setup') {
+      if (res.suggestedRole !== 'admin') {
+        setAuthGate('wrong_role');
+        return;
+      }
+      setPendingInvite(res.invite);
+      setSetupName(res.suggestedName);
+      setSetupDept(res.suggestedDepartment);
+      setSetupTitle(res.suggestedJobTitle);
+      setAuthGate('profile_setup');
+      return;
+    }
+    if (res.status === 'not_invited') {
+      if (!isSyntheticUsername && !fbUser.emailVerified) {
+        setAuthGate('verify_email');
+        return;
+      }
+      setAuthGate('not_invited');
+      return;
+    }
+    if (res.user.role !== 'admin') {
+      setAdminUser(res.user);
+      setAuthGate('wrong_role');
+      return;
+    }
+
+    setAdminUser(res.user);
+    setSecurityRecord(res.security);
+
+    const hasSavedTotp = Boolean(res.security?.totpEnabled && res.security?.totpSecret);
+    const sessionAlreadyVerified =
+      !freshLogin && (totpPassedForUidRef.current === fbUser.uid || isTotpVerifiedForSession(fbUser.uid));
+
+    if (!hasSavedTotp) {
+      setMandatorySetupSecret((prev) => prev || generateTotpSecret());
+      setMandatorySetupCode('');
+      setMandatoryRecoveryCodes(null);
+      setAuthError(null);
+      setAuthGate('totp_setup');
+      return;
+    }
+
+    if (!sessionAlreadyVerified) {
+      setTotpCodeInput('');
+      setUseRecoveryMode(false);
+      setAuthError(null);
+      setAuthGate('totp_verify');
+      return;
+    }
+
+    const nextExpiryIso = saveTotpVerifiedSession(fbUser.uid);
+    totpPassedForUidRef.current = fbUser.uid;
+    setAdminUser({ ...res.user, sessionExpiresAt: nextExpiryIso });
+    setAuthGate('authorized');
+    setAuthError(null);
   }, []);
 
-  // Check if first-run admin setup is required
+  // Automatically process ?mode=verifyEmail&oobCode=... links if opened here
   useEffect(() => {
-    let active = true;
-    trackerFetch<{
-      envConfigured: boolean;
-      envTotpConfigured?: boolean;
-      adminEmail: string;
-      emailLocked?: boolean;
-      storageMode?: 'persistent' | 'ephemeral';
-      hasPersistentSecret?: boolean;
-      setupRequired: boolean;
-      totpSetupRequired: boolean;
-      serverTime: string;
-    }>('/auth/admin/status')
-      .then((res) => {
-        if (!active) return;
-        setSetupRequired(res.setupRequired);
-        setTotpSetupRequired(res.totpSetupRequired);
-        setAdminEmail(res.adminEmail || '');
-        setEmailLocked(Boolean(res.emailLocked));
-        setEnvConfigured(Boolean(res.envConfigured));
-        setEnvTotpConfigured(Boolean(res.envTotpConfigured));
-        if (res.storageMode) setStorageMode(res.storageMode);
-        if (typeof res.hasPersistentSecret === 'boolean') {
-          setHasPersistentSecret(res.hasPersistentSecret);
-        }
-        syncServerTime(res.serverTime);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setAuthError(
-          err instanceof TrackerApiError
-            ? err.message
-            : 'Unable to reach the tracker API server.'
-        );
-      })
-      .finally(() => {
-        if (active) setCheckingStatus(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [syncServerTime]);
-
-  const fetchOverview = useCallback(
-    async (authToken: string) => {
-      setLoadingOverview(true);
-      try {
-        const res = await trackerFetch<AdminOverviewDTO>('/admin/overview', {
-          token: authToken,
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get('mode');
+    const oobCode = params.get('oobCode');
+    if (mode === 'verifyEmail' && oobCode) {
+      setVerifyBusy(true);
+      verifyEmailActionCode(oobCode)
+        .then(async () => {
+          setAuthInfo('Your email address has been verified.');
+          window.history.replaceState({}, '', window.location.pathname);
+          if (auth.currentUser) {
+            await resolveFirebaseAdmin(auth.currentUser, true);
+          }
+        })
+        .catch((err) => {
+          setAuthError(formatFriendlyAuthError(err));
+        })
+        .finally(() => {
+          setVerifyBusy(false);
         });
-        syncServerTime(res.serverTime);
-        setOverview(res);
-        setSettings(res.settings);
-        setRetentionDaysInput(res.settings.screenshotRetentionDays);
-        setTimeoutMinutesInput(res.settings.inactivityTimeoutMinutes);
-      } catch (err) {
-        if (!handleAuthExpiry(err)) {
-          showNotice('error', err instanceof Error ? err.message : 'Failed to load dashboard.');
-        }
-      } finally {
-        setLoadingOverview(false);
-      }
-    },
-    [handleAuthExpiry, showNotice, syncServerTime]
-  );
+    }
+  }, [resolveFirebaseAdmin]);
 
-  const fetchEmployees = useCallback(
-    async (authToken: string) => {
-      setLoadingEmployees(true);
+  // Firebase Auth listener with rolling 7-day saved login
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      setFirebaseUser(fbUser);
+      if (!fbUser) {
+        setAdminUser(null);
+        setSecurityRecord(null);
+        setOverview(null);
+        setReports(null);
+        setEmployees([]);
+        setInvites([]);
+        totpPassedForUidRef.current = null;
+        setAuthGate('signed_out');
+        return;
+      }
+
+      const freshLogin = isFreshLoginRef.current;
+      isFreshLoginRef.current = false;
+
       try {
-        const res = await trackerFetch<{ employees: TrackerUserDTO[] }>('/admin/employees', {
-          token: authToken,
-        });
-        setEmployees(res.employees);
+        await resolveFirebaseAdmin(fbUser, freshLogin);
       } catch (err) {
-        if (!handleAuthExpiry(err)) {
-          showNotice('error', err instanceof Error ? err.message : 'Failed to load employees.');
-        }
-      } finally {
-        setLoadingEmployees(false);
+        setAuthError(formatFriendlyAuthError(err));
+        setAuthGate('signed_out');
       }
-    },
-    [handleAuthExpiry, showNotice]
-  );
+    });
+    return () => unsub();
+  }, [resolveFirebaseAdmin]);
 
-  const fetchReports = useCallback(
-    async (authToken: string, empId = reportEmployeeFilter, start = reportStartDate, end = reportEndDate) => {
+  // Real-time Live Dashboard subscription when authorized
+  useEffect(() => {
+    if (authGate !== 'authorized') return;
+    setOverviewError(null);
+    const unsub = subscribeTrackerOverview(
+      (data) => {
+        syncServerTime(data.serverTime);
+        setOverview(data);
+        setSettings(data.settings);
+        setEmployees(data.employees.map((row) => row.employee));
+        if (!settingsInitializedRef.current) {
+          settingsInitializedRef.current = true;
+          setRetentionDaysInput(data.settings.screenshotRetentionDays);
+          setTimeoutMinutesInput(data.settings.inactivityTimeoutMinutes);
+        }
+      },
+      (err) => {
+        setOverviewError(err.message);
+      }
+    );
+    return () => unsub();
+  }, [authGate, syncServerTime]);
+
+  const loadEmployees = useCallback(async () => {
+    setLoadingEmployees(true);
+    try {
+      const data = await fetchAdminEmployeesAndInvites();
+      setEmployees(data.employees);
+      setInvites(data.invites);
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Failed to load employees.');
+    } finally {
+      setLoadingEmployees(false);
+    }
+  }, [showNotice]);
+
+  const loadReports = useCallback(
+    async (empId = reportEmployeeFilter, start = reportStartDate, end = reportEndDate) => {
       setLoadingReports(true);
       try {
-        const qs = new URLSearchParams();
-        if (empId && empId !== 'all') qs.set('employeeId', empId);
-        qs.set('startDate', start);
-        qs.set('endDate', end);
-        const res = await trackerFetch<AdminReportsDTO>(`/admin/reports?${qs.toString()}`, {
-          token: authToken,
-        });
+        const res = await fetchAdminReports({ employeeId: empId, startDate: start, endDate: end });
         syncServerTime(res.serverTime);
         setReports(res);
       } catch (err) {
-        if (!handleAuthExpiry(err)) {
-          showNotice('error', err instanceof Error ? err.message : 'Failed to load attendance report.');
-        }
+        showNotice('error', err instanceof Error ? err.message : 'Failed to load attendance reports.');
       } finally {
         setLoadingReports(false);
       }
     },
-    [handleAuthExpiry, reportEmployeeFilter, reportEndDate, reportStartDate, showNotice, syncServerTime]
+    [reportEmployeeFilter, reportEndDate, reportStartDate, showNotice, syncServerTime]
   );
 
-  const fetchSettings = useCallback(
-    async (authToken: string) => {
-      try {
-        const res = await trackerFetch<{ settings: TrackerSettingsDTO }>('/admin/settings', {
-          token: authToken,
-        });
-        setSettings(res.settings);
-        setRetentionDaysInput(res.settings.screenshotRetentionDays);
-        setTimeoutMinutesInput(res.settings.inactivityTimeoutMinutes);
-      } catch (err) {
-        handleAuthExpiry(err);
-      }
-    },
-    [handleAuthExpiry]
-  );
+  const loadSettings = useCallback(async () => {
+    const cfg = await fetchTrackerConfig();
+    setSettings(cfg);
+    setRetentionDaysInput(cfg.screenshotRetentionDays);
+    setTimeoutMinutesInput(cfg.inactivityTimeoutMinutes);
+  }, []);
 
-  // Initial load on login
+  const loadLoginLogs = useCallback(async (uid: string) => {
+    setLoadingLoginLogs(true);
+    try {
+      const logs = await fetchMyLoginLogs(uid);
+      setLoginLogs(logs);
+      logsLoadedRef.current = true;
+    } finally {
+      setLoadingLoginLogs(false);
+    }
+  }, []);
+
+  // Rolling 7-day active-time renewal (throttled so clicks/keystrokes never stutter the UI)
   useEffect(() => {
-    if (!token) return;
-    void fetchOverview(token);
-    void fetchEmployees(token);
-    void fetchReports(token);
-  }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (authGate !== 'authorized' || !firebaseUser?.uid) return;
+    const uid = firebaseUser.uid;
+    const handleActivity = () => {
+      const nextExpiryIso = touchActiveSession(uid);
+      const nowMs = Date.now();
+      if (nowMs - lastActivityUiUpdateRef.current < 60_000) return;
+      lastActivityUiUpdateRef.current = nowMs;
+      setAdminUser((prev) =>
+        prev && prev.sessionExpiresAt !== nextExpiryIso
+          ? { ...prev, sessionExpiresAt: nextExpiryIso, lastActiveAt: new Date(nowMs).toISOString() }
+          : prev
+      );
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') handleActivity();
+    };
+    window.addEventListener('pointerdown', handleActivity, { passive: true });
+    window.addEventListener('keydown', handleActivity, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pointerdown', handleActivity);
+      window.removeEventListener('keydown', handleActivity);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [authGate, firebaseUser?.uid]);
 
-  // Optional 30s live dashboard auto-refresh
+  // Lazy-load secondary tabs only when opened (eliminates redundant startup reads & lag)
   useEffect(() => {
-    if (!token || activeTab !== 'dashboard' || !autoRefresh) return;
-    const id = window.setInterval(() => {
-      void fetchOverview(token);
-    }, 30_000);
-    return () => window.clearInterval(id);
-  }, [token, activeTab, autoRefresh, fetchOverview]);
+    if (authGate !== 'authorized') return;
+    if (activeTab === 'employees' && !employeesLoadedRef.current) {
+      employeesLoadedRef.current = true;
+      void loadEmployees();
+    } else if (activeTab === 'reports' && !reportsLoadedRef.current) {
+      reportsLoadedRef.current = true;
+      void loadReports();
+    } else if (activeTab === 'settings' && !logsLoadedRef.current && firebaseUser?.uid) {
+      void loadLoginLogs(firebaseUser.uid);
+    }
+  }, [authGate, activeTab, firebaseUser?.uid, loadEmployees, loadReports, loadLoginLogs]);
 
-  // Handlers: Auth (Fixed Email + Password + Google / Microsoft Authenticator 2FA)
-  const handleAdminSetupInit = async (e: React.FormEvent) => {
+  // Auth handlers
+  const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    if (authPassword !== authConfirmPassword) {
-      setAuthError('Passwords do not match.');
-      return;
-    }
-    setAuthSubmitting(true);
+    setAuthInfo(null);
+    setAuthBusy(true);
+    isFreshLoginRef.current = true;
     try {
-      const res = await trackerFetch<{
-        setupToken: string;
-        adminEmail: string;
-        totpSecret: string;
-        totpSecretFormatted: string;
-        otpauthUri: string;
-        issuer: string;
-      }>('/auth/admin/setup-init', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: setupName.trim() || 'Admin',
-          email: adminEmail.trim(),
-          password: authPassword,
-        }),
-      });
-      setTotpEnrollment(res);
-      setTotpCodeInput('');
-      setAuthPassword('');
-      setAuthConfirmPassword('');
+      await loginWithUsernameOrEmail(identifier, password);
+      setPassword('');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Unable to start admin setup.');
+      isFreshLoginRef.current = false;
+      setAuthError(formatFriendlyAuthError(err));
     } finally {
-      setAuthSubmitting(false);
+      setAuthBusy(false);
     }
   };
 
-  const handleConfirmTotpEnrollment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!totpEnrollment) return;
+  const handleOAuthLogin = async (provider: 'google' | 'microsoft') => {
     setAuthError(null);
-    setAuthSubmitting(true);
+    setAuthInfo(null);
+    setOauthBusy(provider);
+    isFreshLoginRef.current = true;
     try {
-      const res = await trackerFetch<{
-        token: string;
-        user: TrackerUserDTO;
-        recoveryCodes: string[];
-        serverTime: string;
-      }>('/auth/admin/setup-confirm', {
-        method: 'POST',
-        body: JSON.stringify({
-          setupToken: totpEnrollment.setupToken,
-          totpCode: totpCodeInput.replace(/\s+/g, ''),
-        }),
-      });
-      setTotpEnrollment(null);
-      setTotpCodeInput('');
-      setSetupRequired(false);
-      setTotpSetupRequired(false);
-      setPendingRecoveryCodes(res.recoveryCodes);
-      setPendingSessionAfterCodes({
-        token: res.token,
-        user: res.user,
-        serverTime: res.serverTime,
-      });
+      if (provider === 'google') await loginWithGoogle();
+      else await loginWithMicrosoft();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Invalid authenticator code.');
+      isFreshLoginRef.current = false;
+      setAuthError(formatFriendlyAuthError(err));
     } finally {
-      setAuthSubmitting(false);
+      setOauthBusy(null);
     }
   };
 
-  const handleEnterDashboardAfterRecoveryCodes = () => {
-    if (!pendingSessionAfterCodes) return;
-    setToken(pendingSessionAfterCodes.token);
-    setAdminUser(pendingSessionAfterCodes.user);
-    syncServerTime(pendingSessionAfterCodes.serverTime);
-    setPendingRecoveryCodes(null);
-    setPendingSessionAfterCodes(null);
-    showNotice('success', 'Admin account secured with Google / Microsoft Authenticator 2FA.');
-  };
-
-  const handleAdminLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleForgotPassword = async () => {
     setAuthError(null);
-    setAuthSubmitting(true);
+    setAuthInfo(null);
     try {
-      const res = await trackerFetch<{
-        requiresTwoFactor?: boolean;
-        challengeToken?: string;
-        requiresTotpEnrollment?: boolean;
-        setupToken?: string;
-        adminEmail?: string;
-        totpSecret?: string;
-        totpSecretFormatted?: string;
-        otpauthUri?: string;
-        issuer?: string;
-      }>('/auth/admin/login', {
-        method: 'POST',
-        body: JSON.stringify({ email: adminEmail, password: authPassword }),
-      });
-
-      setAuthPassword('');
-
-      if (res.requiresTotpEnrollment && res.setupToken && res.otpauthUri && res.totpSecret) {
-        setTotpEnrollment({
-          setupToken: res.setupToken,
-          adminEmail: res.adminEmail || adminEmail,
-          totpSecret: res.totpSecret,
-          totpSecretFormatted: res.totpSecretFormatted || res.totpSecret,
-          otpauthUri: res.otpauthUri,
-          issuer: res.issuer || 'SpatioCore Tech',
-        });
-        setTotpCodeInput('');
-        return;
-      }
-
-      if (res.requiresTwoFactor && res.challengeToken) {
-        setTotpChallenge({
-          challengeToken: res.challengeToken,
-          adminEmail: res.adminEmail || adminEmail,
-        });
-        setTotpCodeInput('');
-        setUseRecoveryCodeMode(false);
-        return;
-      }
-
-      setAuthError('Unexpected response from server. Please try again.');
+      await sendResetPassword(identifier);
+      setAuthInfo('Password reset email sent. Check your inbox and junk/spam folder.');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Invalid admin credentials.');
-    } finally {
-      setAuthSubmitting(false);
+      setAuthError(formatFriendlyAuthError(err));
     }
   };
 
-  const handleVerifyTwoFactor = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!totpChallenge) return;
+  const handleResendVerification = async () => {
+    if (!auth.currentUser || resendCooldown > 0) return;
+    setVerifyBusy(true);
     setAuthError(null);
-    setAuthSubmitting(true);
+    setAuthInfo(null);
     try {
-      const res = await trackerFetch<{
-        token: string;
-        user: TrackerUserDTO;
-        serverTime: string;
-      }>('/auth/admin/verify-2fa', {
-        method: 'POST',
-        body: JSON.stringify({
-          challengeToken: totpChallenge.challengeToken,
-          code: totpCodeInput.trim(),
-          isRecoveryCode: useRecoveryCodeMode,
-        }),
-      });
-      setToken(res.token);
-      setAdminUser(res.user);
-      syncServerTime(res.serverTime);
-      setTotpChallenge(null);
-      setTotpCodeInput('');
-      setUseRecoveryCodeMode(false);
+      await sendAdminVerificationEmail(auth.currentUser);
+      setResendCooldown(60);
+      setAuthInfo('Verification email sent. Check your inbox and Junk/Spam folder.');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Verification failed.');
+      setAuthError(formatFriendlyAuthError(err));
     } finally {
-      setAuthSubmitting(false);
+      setVerifyBusy(false);
     }
   };
 
-  const copyToClipboard = async (text: string, type: 'key' | 'codes') => {
+  const handleCheckEmailVerified = async () => {
+    if (!auth.currentUser) return;
+    setVerifyBusy(true);
+    setAuthError(null);
     try {
-      await navigator.clipboard.writeText(text);
-      if (type === 'key') {
-        setCopiedKey(true);
-        window.setTimeout(() => setCopiedKey(false), 2500);
+      await auth.currentUser.reload();
+      await auth.currentUser.getIdToken(true);
+      if (auth.currentUser.emailVerified) {
+        setAuthInfo('Email verified!');
+        await resolveFirebaseAdmin(auth.currentUser, true);
       } else {
-        setCopiedCodes(true);
-        window.setTimeout(() => setCopiedCodes(false), 2500);
+        setAuthError('Still showing unverified. Open the link from your email or paste it below.');
       }
-    } catch {
-      showNotice('error', 'Could not copy automatically. Please select and copy manually.');
-    }
-  };
-
-  const downloadRecoveryCodesFile = (codes: string[]) => {
-    const content = [
-      'SpatioCore Tech — Work Tracker Admin Recovery Codes',
-      `Account: ${adminEmail}`,
-      `Generated: ${new Date().toISOString()}`,
-      '',
-      'Each code can be used ONCE if you lose access to Google or Microsoft Authenticator.',
-      '',
-      ...codes,
-      '',
-    ].join('\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'spatiocore-admin-recovery-codes.txt';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleRegenerateRecoveryCodes = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!token) return;
-    setRegenLoading(true);
-    try {
-      const res = await trackerFetch<{ recoveryCodes: string[]; user: TrackerUserDTO }>(
-        '/admin/security/recovery-codes',
-        {
-          method: 'POST',
-          token,
-          body: JSON.stringify({ totpCode: regenCodeInput.replace(/\s+/g, '') }),
-        }
-      );
-      setAdminUser(res.user);
-      setRegenCodeInput('');
-      setPendingRecoveryCodes(res.recoveryCodes);
-      showNotice('success', 'New recovery codes generated. Save them securely.');
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Failed to regenerate recovery codes.');
+      setAuthError(formatFriendlyAuthError(err));
     } finally {
-      setRegenLoading(false);
+      setVerifyBusy(false);
     }
   };
 
-  const handleStartReEnrollTotp = async (e: React.FormEvent) => {
+  const handleVerifyPastedLink = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
-    setReEnrollBusy(true);
+    setVerifyBusy(true);
+    setAuthError(null);
+    setAuthInfo(null);
     try {
-      const res = await trackerFetch<{
-        setupToken: string;
-        totpSecret: string;
-        totpSecretFormatted: string;
-        otpauthUri: string;
-      }>('/admin/security/totp/reset-init', {
-        method: 'POST',
-        token,
-        body: JSON.stringify({
-          currentPassword: reEnrollPassword,
-          currentTotpCode: reEnrollCurrentCode.replace(/\s+/g, ''),
-        }),
+      await verifyEmailActionCode(verifyLinkInput);
+      setVerifyLinkInput('');
+      setAuthInfo('Email verified successfully!');
+      if (auth.currentUser) {
+        await resolveFirebaseAdmin(auth.currentUser, true);
+      }
+    } catch (err) {
+      setAuthError(formatFriendlyAuthError(err));
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const handleCompleteProfileSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!firebaseUser) return;
+    setSetupBusy(true);
+    setAuthError(null);
+    try {
+      const profile = await createOrClaimTrackerUserProfile({
+        firebaseUser,
+        role: 'admin',
+        name: setupName,
+        department: setupDept,
+        jobTitle: setupTitle,
+        invite: pendingInvite,
       });
-      setReEnrollData(res);
-      setReEnrollPassword('');
-      setReEnrollCurrentCode('');
-      setReEnrollNewCode('');
+      setAdminUser(profile);
+      setPendingInvite(null);
+      if (securityRecord?.totpEnabled && securityRecord?.totpSecret) {
+        setAuthGate('totp_verify');
+      } else {
+        setMandatorySetupSecret(generateTotpSecret());
+        setMandatorySetupCode('');
+        setMandatoryRecoveryCodes(null);
+        setAuthGate('totp_setup');
+      }
+      showNotice('success', 'Admin profile saved. Complete Authenticator setup to open the console.');
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Could not start authenticator re-pairing.');
+      setAuthError(formatFriendlyAuthError(err));
     } finally {
-      setReEnrollBusy(false);
+      setSetupBusy(false);
     }
   };
 
-  const handleConfirmReEnrollTotp = async (e: React.FormEvent) => {
+  const handleConfirmMandatoryTotpSetup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token || !reEnrollData) return;
-    setReEnrollBusy(true);
+    if (!firebaseUser || !mandatorySetupSecret) return;
+    setMandatorySetupBusy(true);
+    setAuthError(null);
     try {
-      const res = await trackerFetch<{ user: TrackerUserDTO; recoveryCodes: string[] }>(
-        '/admin/security/totp/reset-confirm',
-        {
-          method: 'POST',
-          token,
-          body: JSON.stringify({
-            setupToken: reEnrollData.setupToken,
-            totpCode: reEnrollNewCode.replace(/\s+/g, ''),
-          }),
-        }
+      const verify = await verifyTotpCode(mandatorySetupSecret, mandatorySetupCode);
+      if (!verify.valid) {
+        setAuthError('Invalid 6-digit code. Make sure your phone date & time is set to Automatic.');
+        return;
+      }
+      const provider = detectAuthProvider(firebaseUser);
+      const { plainCodes, hashedCodes } = await generateRecoveryCodes(8);
+      const nextExpiryIso = await saveUserSecurityConfig({
+        uid: firebaseUser.uid,
+        totpSecret: mandatorySetupSecret,
+        recoveryCodeHashes: hashedCodes,
+        totpLastUsedStep: verify.matchedStep,
+        provider,
+      });
+      const nowIso = new Date().toISOString();
+      await recordLoginEvent({
+        uid: firebaseUser.uid,
+        email: adminUser?.email || firebaseUser.email || '',
+        provider,
+        event: 'authenticator_setup',
+        authenticatorVerified: true,
+        sessionExpiresAt: nextExpiryIso,
+      });
+      setSecurityRecord({
+        uid: firebaseUser.uid,
+        totpEnabled: true,
+        totpSecret: mandatorySetupSecret,
+        totpLastUsedStep: verify.matchedStep,
+        recoveryCodeHashes: hashedCodes,
+        setupAt: nowIso,
+        lastVerifiedAt: nowIso,
+      });
+      setAdminUser((u) =>
+        u
+          ? {
+              ...u,
+              totpEnabled: true,
+              recoveryCodesRemaining: plainCodes.length,
+              authenticatorVerifiedAt: nowIso,
+              lastLoginAt: nowIso,
+              lastActiveAt: nowIso,
+              lastAuthProvider: provider,
+              sessionExpiresAt: nextExpiryIso,
+            }
+          : u
       );
-      setAdminUser(res.user);
-      setReEnrollData(null);
-      setReEnrollNewCode('');
-      setPendingRecoveryCodes(res.recoveryCodes);
-      showNotice('success', 'Authenticator app updated and new recovery codes issued.');
+      totpPassedForUidRef.current = firebaseUser.uid;
+      setMandatoryRecoveryCodes(plainCodes);
+      setMandatorySetupCode('');
+      showNotice('success', 'Authenticator saved to Firebase Firestore. Save your backup recovery codes.');
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Invalid verification code.');
+      setAuthError(formatFriendlyAuthError(err));
     } finally {
-      setReEnrollBusy(false);
+      setMandatorySetupBusy(false);
+    }
+  };
+
+  const handleFinishMandatorySetup = () => {
+    setMandatoryRecoveryCodes(null);
+    setMandatorySetupSecret(null);
+    setAuthError(null);
+    setAuthGate('authorized');
+  };
+
+  const handleVerifyTotp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!firebaseUser || !securityRecord) return;
+    setTotpBusy(true);
+    setAuthError(null);
+    try {
+      const provider = detectAuthProvider(firebaseUser);
+      let nextExpiryIso = '';
+      let eventType: TrackerLoginLogDTO['event'] = 'login_verified';
+
+      if (useRecoveryMode) {
+        const hash = await hashRecoveryCode(totpCodeInput);
+        const idx = securityRecord.recoveryCodeHashes.indexOf(hash);
+        if (idx === -1) {
+          setAuthError('Invalid recovery code.');
+          return;
+        }
+        const remaining = securityRecord.recoveryCodeHashes.filter((_, i) => i !== idx);
+        nextExpiryIso = await updateUserSecurityAfterVerify({
+          uid: firebaseUser.uid,
+          recoveryCodeHashes: remaining,
+          provider,
+        });
+        setSecurityRecord({
+          ...securityRecord,
+          recoveryCodeHashes: remaining,
+          lastVerifiedAt: new Date().toISOString(),
+        });
+        eventType = 'recovery_code_login';
+      } else {
+        const result = await verifyTotpCode(
+          securityRecord.totpSecret,
+          totpCodeInput,
+          securityRecord.totpLastUsedStep
+        );
+        if (!result.valid) {
+          setAuthError('Invalid 6-digit authenticator code.');
+          return;
+        }
+        nextExpiryIso = await updateUserSecurityAfterVerify({
+          uid: firebaseUser.uid,
+          totpLastUsedStep: result.matchedStep,
+          provider,
+        });
+        setSecurityRecord({
+          ...securityRecord,
+          totpLastUsedStep: result.matchedStep,
+          lastVerifiedAt: new Date().toISOString(),
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      await recordLoginEvent({
+        uid: firebaseUser.uid,
+        email: adminUser?.email || firebaseUser.email || '',
+        provider,
+        event: eventType,
+        authenticatorVerified: true,
+        sessionExpiresAt: nextExpiryIso,
+      });
+      setAdminUser((u) =>
+        u
+          ? {
+              ...u,
+              authenticatorVerifiedAt: nowIso,
+              lastLoginAt: nowIso,
+              lastActiveAt: nowIso,
+              lastAuthProvider: provider,
+              sessionExpiresAt: nextExpiryIso,
+              recoveryCodesRemaining:
+                eventType === 'recovery_code_login'
+                  ? Math.max(0, (u.recoveryCodesRemaining || 1) - 1)
+                  : u.recoveryCodesRemaining,
+            }
+          : u
+      );
+      totpPassedForUidRef.current = firebaseUser.uid;
+      setTotpCodeInput('');
+      setAuthGate('authorized');
+    } catch (err) {
+      setAuthError(formatFriendlyAuthError(err));
+    } finally {
+      setTotpBusy(false);
     }
   };
 
   const handleLogout = async () => {
-    const oldToken = token;
-    setToken(null);
+    totpPassedForUidRef.current = null;
+    clearPrivateScreenshotCache();
+    await logout();
     setAdminUser(null);
+    setSecurityRecord(null);
     setOverview(null);
     setReports(null);
     setEmployees([]);
+    setInvites([]);
+    setLoginLogs([]);
+    setMandatorySetupSecret(null);
+    setMandatorySetupCode('');
+    setMandatoryRecoveryCodes(null);
     setLightboxShot(null);
-    setTotpChallenge(null);
-    setTotpEnrollment(null);
-    setPendingRecoveryCodes(null);
-    setPendingSessionAfterCodes(null);
-    setTotpCodeInput('');
+    settingsInitializedRef.current = false;
+    employeesLoadedRef.current = false;
+    reportsLoadedRef.current = false;
+    logsLoadedRef.current = false;
+    lastActivityUiUpdateRef.current = 0;
     setAuthError(null);
-    if (oldToken) {
-      try {
-        await trackerFetch('/auth/logout', { method: 'POST', token: oldToken });
-      } catch {
-        // Ignore
-      }
+    setAuthInfo(null);
+    setAuthGate('signed_out');
+  };
+
+  // Employee & Invite handlers
+  const handleCreateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmpFormSubmitting(true);
+    try {
+      const created = await createTrackerAccountByAdmin(createForm);
+      setShowCreateModal(false);
+      setCreateForm({
+        name: '',
+        usernameOrEmail: '',
+        password: '',
+        department: 'GIS & Operations',
+        jobTitle: 'GIS Analyst',
+        role: 'employee',
+      });
+      showNotice(
+        'success',
+        `Account created for ${created.name} (${created.username || created.email}).`
+      );
+      await loadEmployees();
+    } catch (err) {
+      showNotice('error', formatFriendlyAuthError(err));
+    } finally {
+      setEmpFormSubmitting(false);
     }
   };
 
-  // Handlers: Employees
-  const openAddEmployeeModal = () => {
-    setEmpForm({
-      name: '',
-      email: '',
-      department: 'GIS & Operations',
-      jobTitle: 'GIS Analyst',
-      password: '',
-    });
-    setShowAddModal(true);
-  };
-
-  const handleCreateEmployee = async (e: React.FormEvent) => {
+  const handleCreateInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
+    if (!firebaseUser) return;
     setEmpFormSubmitting(true);
     try {
-      await trackerFetch('/admin/employees', {
-        method: 'POST',
-        token,
-        body: JSON.stringify(empForm),
+      const invite = await createOrUpdateTrackerInvite({
+        ...inviteForm,
+        invitedBy: firebaseUser.uid,
       });
-      setShowAddModal(false);
-      showNotice('success', `Employee "${empForm.name}" created.`);
-      await Promise.all([fetchEmployees(token), fetchOverview(token)]);
+      setShowInviteModal(false);
+      setInviteForm({
+        name: '',
+        email: '',
+        department: 'GIS & Operations',
+        jobTitle: 'GIS Analyst',
+        role: 'employee',
+      });
+      showNotice('success', `Invite saved for ${invite.email}.`);
+      await loadEmployees();
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Failed to create employee.');
+      showNotice('error', err instanceof Error ? err.message : 'Failed to save invite.');
     } finally {
       setEmpFormSubmitting(false);
     }
@@ -697,22 +907,13 @@ export default function AdminTrackerPage() {
 
   const handleUpdateEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token || !editingEmployee) return;
+    if (!editingEmployee) return;
     setEmpFormSubmitting(true);
     try {
-      await trackerFetch(`/admin/employees/${editingEmployee.id}`, {
-        method: 'PATCH',
-        token,
-        body: JSON.stringify({
-          name: empForm.name,
-          email: empForm.email,
-          department: empForm.department,
-          jobTitle: empForm.jobTitle,
-        }),
-      });
+      await updateTrackerUserByAdmin(editingEmployee.id, editForm);
       setEditingEmployee(null);
-      showNotice('success', `Updated "${empForm.name}".`);
-      await Promise.all([fetchEmployees(token), fetchOverview(token)]);
+      showNotice('success', `Updated ${editForm.name}.`);
+      await loadEmployees();
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Failed to update employee.');
     } finally {
@@ -721,103 +922,65 @@ export default function AdminTrackerPage() {
   };
 
   const handleToggleEmployeeActive = async (emp: TrackerUserDTO) => {
-    if (!token) return;
     try {
-      await trackerFetch(`/admin/employees/${emp.id}`, {
-        method: 'PATCH',
-        token,
-        body: JSON.stringify({ active: !emp.active }),
-      });
+      await updateTrackerUserByAdmin(emp.id, { active: !emp.active });
       setConfirmToggleId(null);
-      showNotice(
-        'success',
-        emp.active
-          ? `${emp.name} has been deactivated and signed out.`
-          : `${emp.name} has been reactivated.`
-      );
-      await Promise.all([fetchEmployees(token), fetchOverview(token)]);
+      showNotice('success', emp.active ? `${emp.name} deactivated.` : `${emp.name} reactivated.`);
+      await loadEmployees();
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Failed to update account status.');
     }
   };
 
-  const handleResetPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!token || !resetPasswordEmployee) return;
-    setEmpFormSubmitting(true);
+  const handleToggleInvite = async (inv: TrackerInviteDTO) => {
     try {
-      await trackerFetch(`/admin/employees/${resetPasswordEmployee.id}/reset-password`, {
-        method: 'POST',
-        token,
-        body: JSON.stringify({ newPassword: newPasswordInput }),
-      });
-      const targetName = resetPasswordEmployee.name;
-      setResetPasswordEmployee(null);
-      setNewPasswordInput('');
-      showNotice('success', `Password reset for ${targetName}. They will need to sign in again.`);
+      await toggleTrackerInviteActive(inv.emailHash, !inv.active);
+      showNotice('success', inv.active ? `Paused invite for ${inv.email}.` : `Resumed invite for ${inv.email}.`);
+      await loadEmployees();
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Failed to reset password.');
-    } finally {
-      setEmpFormSubmitting(false);
+      showNotice('error', err instanceof Error ? err.message : 'Failed to update invite.');
     }
   };
 
-  // Handlers: Reports & Screenshots
-  const handleExportCsv = async () => {
-    if (!token) return;
-    setExportingCsv(true);
+  const handleDeleteInvite = async (inv: TrackerInviteDTO) => {
     try {
-      await downloadAttendanceCsv(token, {
-        employeeId: reportEmployeeFilter,
-        startDate: reportStartDate,
-        endDate: reportEndDate,
-      });
-      showNotice('success', 'Attendance CSV downloaded.');
+      await deleteTrackerInvite(inv.emailHash);
+      showNotice('success', `Removed invite for ${inv.email}.`);
+      await loadEmployees();
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Failed to export CSV.');
-    } finally {
-      setExportingCsv(false);
+      showNotice('error', err instanceof Error ? err.message : 'Failed to delete invite.');
     }
   };
 
-  const handleDeleteScreenshot = async (screenshotId: string) => {
-    if (!token) return;
+  // Screenshot & Report handlers
+  const handleDeleteScreenshot = async (shot: ScreenshotMetaDTO) => {
     try {
-      await trackerFetch(`/admin/screenshots/${screenshotId}`, {
-        method: 'DELETE',
-        token,
-      });
+      await deleteScreenshotByAdmin(shot);
       setLightboxShot(null);
-      showNotice('success', 'Screenshot permanently deleted from private storage.');
-      await Promise.all([fetchReports(token), fetchOverview(token)]);
+      showNotice('success', 'Screenshot removed.');
+      await loadReports();
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Failed to delete screenshot.');
     }
   };
 
-  // Handlers: Settings
+  const handleExportCsv = () => {
+    if (!reports) return;
+    exportReportsToCsv(reports);
+    showNotice('success', 'Attendance CSV downloaded.');
+  };
+
+  // Settings & 2FA handlers
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
     setSavingSettings(true);
     try {
-      const res = await trackerFetch<{ settings: TrackerSettingsDTO; purgedCount: number }>(
-        '/admin/settings',
-        {
-          method: 'PATCH',
-          token,
-          body: JSON.stringify({
-            screenshotRetentionDays: Number(retentionDaysInput),
-            inactivityTimeoutMinutes: Number(timeoutMinutesInput),
-          }),
-        }
-      );
-      setSettings(res.settings);
-      showNotice(
-        'success',
-        `Settings saved.${res.purgedCount > 0 ? ` Purged ${res.purgedCount} expired screenshot(s).` : ''}`
-      );
-      void fetchOverview(token);
+      const updated = await saveTrackerConfig({
+        screenshotRetentionDays: Number(retentionDaysInput),
+        inactivityTimeoutMinutes: Number(timeoutMinutesInput),
+      });
+      setSettings(updated);
+      showNotice('success', 'Tracker policies saved to Firestore.');
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Failed to save settings.');
     } finally {
@@ -825,23 +988,13 @@ export default function AdminTrackerPage() {
     }
   };
 
-  const handleRunCleanupNow = async () => {
-    if (!token) return;
+  const handleRunCleanup = async () => {
     setCleaningUp(true);
     try {
-      const res = await trackerFetch<{ purgedCount: number; settings: TrackerSettingsDTO }>(
-        '/admin/screenshots/cleanup',
-        {
-          method: 'POST',
-          token,
-        }
-      );
+      const res = await runExpiredScreenshotCleanup();
       setSettings(res.settings);
-      showNotice(
-        'success',
-        `Cleanup finished. Deleted ${res.purgedCount} expired screenshot${res.purgedCount === 1 ? '' : 's'}.`
-      );
-      await Promise.all([fetchOverview(token), fetchReports(token)]);
+      showNotice('success', `Cleanup finished. Removed ${res.purgedCount} expired capture(s).`);
+      await loadReports();
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Cleanup failed.');
     } finally {
@@ -849,12 +1002,113 @@ export default function AdminTrackerPage() {
     }
   };
 
-  // Loading state before showing Login vs First-Run Setup
-  if (checkingStatus) {
+  const handleLinkPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLinkingPassword(true);
+    try {
+      await linkPasswordToCurrentUser(linkPasswordInput);
+      setLinkPasswordInput('');
+      showNotice('success', 'Password linked! You can now sign in with Email + Password too.');
+    } catch (err) {
+      showNotice('error', formatFriendlyAuthError(err));
+    } finally {
+      setLinkingPassword(false);
+    }
+  };
+
+  const handleStartEnableTotp = () => {
+    setTotpEnrollSecret(generateTotpSecret());
+    setTotpEnrollCode('');
+  };
+
+  const handleConfirmEnableTotp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!firebaseUser || !totpEnrollSecret) return;
+    setTotpEnrollBusy(true);
+    try {
+      const verify = await verifyTotpCode(totpEnrollSecret, totpEnrollCode);
+      if (!verify.valid) {
+        showNotice('error', 'Invalid 6-digit code. Make sure your phone time is automatic.');
+        return;
+      }
+      const provider = detectAuthProvider(firebaseUser);
+      const { plainCodes, hashedCodes } = await generateRecoveryCodes(8);
+      const nextExpiryIso = await saveUserSecurityConfig({
+        uid: firebaseUser.uid,
+        totpSecret: totpEnrollSecret,
+        recoveryCodeHashes: hashedCodes,
+        totpLastUsedStep: verify.matchedStep,
+        provider,
+      });
+      const nowIso = new Date().toISOString();
+      await recordLoginEvent({
+        uid: firebaseUser.uid,
+        email: adminUser?.email || firebaseUser.email || '',
+        provider,
+        event: 'authenticator_setup',
+        authenticatorVerified: true,
+        sessionExpiresAt: nextExpiryIso,
+      });
+      setSecurityRecord({
+        uid: firebaseUser.uid,
+        totpEnabled: true,
+        totpSecret: totpEnrollSecret,
+        totpLastUsedStep: verify.matchedStep,
+        recoveryCodeHashes: hashedCodes,
+        setupAt: nowIso,
+        lastVerifiedAt: nowIso,
+      });
+      setAdminUser((u) =>
+        u
+          ? {
+              ...u,
+              totpEnabled: true,
+              recoveryCodesRemaining: plainCodes.length,
+              authenticatorVerifiedAt: nowIso,
+              lastLoginAt: nowIso,
+              lastActiveAt: nowIso,
+              lastAuthProvider: provider,
+              sessionExpiresAt: nextExpiryIso,
+            }
+          : u
+      );
+      setNewRecoveryCodes(plainCodes);
+      setTotpEnrollSecret(null);
+      setTotpEnrollCode('');
+      totpPassedForUidRef.current = firebaseUser.uid;
+      void loadLoginLogs(firebaseUser.uid);
+      showNotice('success', 'Authenticator re-paired and saved. Save your new backup recovery codes.');
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Failed to update Authenticator.');
+    } finally {
+      setTotpEnrollBusy(false);
+    }
+  };
+
+  const copyText = async (text: string, which: 'key' | 'codes') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (which === 'key') {
+        setCopiedKey(true);
+        window.setTimeout(() => setCopiedKey(false), 2000);
+      } else {
+        setCopiedCodes(true);
+        window.setTimeout(() => setCopiedCodes(false), 2000);
+      }
+    } catch {
+      showNotice('error', 'Could not copy automatically.');
+    }
+  };
+
+  // =========================================================================
+  // AUTH GATES
+  // =========================================================================
+
+  if (authGate === 'initializing') {
     return (
       <TrackerShell
         title="Tracker Admin Console"
-        subtitle="Verifying administrator configuration…"
+        subtitle="Checking your saved admin session…"
         badgeText="Admin RBAC"
       >
         <div className="flex items-center justify-center py-24 text-primary">
@@ -864,320 +1118,457 @@ export default function AdminTrackerPage() {
     );
   }
 
-  // Unauthenticated: First-Run Setup (Password + QR Authenticator), Recovery Codes Step, or 2-Step Login
-  if (!token || !adminUser) {
-    // One-time Recovery Codes Screen right after completing first-time Authenticator pairing
-    if (pendingRecoveryCodes && pendingSessionAfterCodes) {
-      return (
-        <TrackerShell
-          title="Save Recovery Codes"
-          subtitle="Store these one-time backup codes somewhere safe in case you lose access to Google or Microsoft Authenticator."
-          badgeText="2FA Activated"
-          serverOffsetMs={serverOffsetMs}
-        >
-          <div className="max-w-lg mx-auto mt-8 bg-card-base border border-primary/35 rounded-2xl overflow-hidden shadow-2xl">
-            <div className="h-1 w-full bg-gradient-to-r from-primary via-secondary to-accent" />
-            <div className="p-6 sm:p-8 space-y-5">
-              <div className="flex items-start gap-3">
-                <div className="w-11 h-11 rounded-xl bg-primary/15 border border-primary/30 flex items-center justify-center text-primary shrink-0">
-                  <CheckCircle2 size={22} />
+  if (authGate === 'verify_email' && firebaseUser) {
+    return (
+      <TrackerShell
+        title="Verify Your Admin Email"
+        subtitle="One-time email verification required before accessing admin records."
+        badgeText="Email Verification"
+      >
+        <div className="max-w-lg mx-auto mt-8 bg-card-base border border-primary/30 rounded-2xl overflow-hidden shadow-2xl">
+          <div className="h-1 w-full bg-gradient-to-r from-secondary via-primary to-accent" />
+          <div className="p-6 sm:p-8 space-y-5">
+            <div className="space-y-1.5">
+              <h2 className="font-display text-xl font-bold text-text-base">Confirm Your Inbox</h2>
+              <p className="text-xs text-text-muted leading-relaxed">
+                Signed in as <strong className="text-text-base">{firebaseUser.email}</strong>. Open the verification link we sent (check <strong>Junk / Spam</strong> too), or paste the verification link/code below.
+              </p>
+            </div>
+
+            {authError && (
+              <div className="p-3 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs flex items-start gap-2">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span>{authError}</span>
+              </div>
+            )}
+            {authInfo && (
+              <div className="p-3 rounded-xl border border-primary/30 bg-primary/10 text-primary text-xs flex items-start gap-2">
+                <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
+                <span>{authInfo}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                disabled={verifyBusy}
+                onClick={() => void handleCheckEmailVerified()}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+              >
+                {verifyBusy ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+                <span>I Verified My Email</span>
+              </button>
+              <button
+                type="button"
+                disabled={verifyBusy || resendCooldown > 0}
+                onClick={() => void handleResendVerification()}
+                className="flex-1 py-2.5 px-4 rounded-xl border border-secondary/40 bg-secondary/10 text-secondary font-mono text-xs uppercase tracking-wider hover:bg-secondary/20 disabled:opacity-50 cursor-pointer"
+              >
+                {resendCooldown > 0 ? `Resend (${resendCooldown}s)` : 'Send Email Again'}
+              </button>
+            </div>
+
+            <form onSubmit={handleVerifyPastedLink} className="space-y-2.5 pt-3 border-t border-black/10 dark:border-white/10">
+              <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Or paste verification link / code here
+              </label>
+              <input
+                type="text"
+                value={verifyLinkInput}
+                onChange={(e) => setVerifyLinkInput(e.target.value)}
+                placeholder="https://.../auth/action?mode=verifyEmail&oobCode=..."
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-xs text-text-base"
+              />
+              <button
+                type="submit"
+                disabled={verifyBusy || !verifyLinkInput.trim()}
+                className="w-full py-2.5 rounded-xl border border-primary/30 bg-primary/10 text-primary font-mono text-xs uppercase tracking-wider hover:bg-primary/20 disabled:opacity-50 cursor-pointer"
+              >
+                Verify Pasted Link
+              </button>
+            </form>
+
+            <div className="pt-3 border-t border-black/10 dark:border-white/10 space-y-2.5">
+              <p className="text-[11px] text-text-muted">Or sign in instantly with a verified provider:</p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleOAuthLogin('google')}
+                  className="py-2 rounded-xl border border-black/15 dark:border-white/15 text-xs font-semibold hover:border-primary/40 cursor-pointer"
+                >
+                  Continue with Google
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOAuthLogin('microsoft')}
+                  className="py-2 rounded-xl border border-black/15 dark:border-white/15 text-xs font-semibold hover:border-primary/40 cursor-pointer"
+                >
+                  Continue with Microsoft
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="w-full py-2 text-xs font-mono text-text-muted hover:text-text-base cursor-pointer"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+        </div>
+      </TrackerShell>
+    );
+  }
+
+  if (authGate === 'profile_setup' && firebaseUser) {
+    return (
+      <TrackerShell
+        title="Admin Profile Setup"
+        subtitle="Save your administrator profile in Firebase Firestore."
+        badgeText="First Login"
+      >
+        <div className="max-w-md mx-auto mt-10 bg-card-base border border-primary/30 rounded-2xl overflow-hidden shadow-2xl">
+          <div className="h-1 w-full bg-gradient-to-r from-primary via-secondary to-accent" />
+          <form onSubmit={handleCompleteProfileSetup} className="p-6 sm:p-8 space-y-4">
+            <h2 className="font-display text-xl font-bold text-text-base">Activate Admin Account</h2>
+            <p className="text-xs text-text-muted">
+              Verified account: <strong className="text-text-base">{firebaseUser.email}</strong>
+            </p>
+            {authError && (
+              <div className="p-3 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs">
+                {authError}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Display Name
+              </label>
+              <input
+                required
+                value={setupName}
+                onChange={(e) => setSetupName(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Department
+              </label>
+              <input
+                required
+                value={setupDept}
+                onChange={(e) => setSetupDept(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Job Title
+              </label>
+              <input
+                required
+                value={setupTitle}
+                onChange={(e) => setSetupTitle(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={setupBusy}
+              className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+            >
+              {setupBusy ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
+              <span>Save &amp; Open Console</span>
+            </button>
+          </form>
+        </div>
+      </TrackerShell>
+    );
+  }
+
+  if (authGate === 'totp_setup' && firebaseUser && mandatorySetupSecret) {
+    const accountLabel = adminUser?.email || firebaseUser.email || 'admin@spatiocoretech.com';
+    return (
+      <TrackerShell
+        title="Authenticator Setup Required"
+        subtitle="Set up Google or Microsoft Authenticator once. It will be saved in Firebase Firestore for every future login."
+        badgeText="Mandatory 2FA"
+      >
+        <div className="max-w-lg mx-auto mt-8 bg-card-base border border-primary/35 rounded-2xl overflow-hidden shadow-2xl">
+          <div className="h-1 w-full bg-gradient-to-r from-primary via-secondary to-accent" />
+          {!mandatoryRecoveryCodes ? (
+            <form onSubmit={handleConfirmMandatoryTotpSetup} className="p-6 sm:p-8 space-y-5">
+              <div className="space-y-1.5">
+                <h2 className="font-display text-xl font-bold text-text-base">
+                  Pair Your Authenticator App
+                </h2>
+                <p className="text-xs text-text-muted leading-relaxed">
+                  Scan this QR code with <strong>Google Authenticator</strong> or{' '}
+                  <strong>Microsoft Authenticator</strong> for{' '}
+                  <strong className="text-text-base">{accountLabel}</strong>. Once verified, this
+                  setup is saved to Firebase and required on every fresh admin sign-in.
+                </p>
+              </div>
+
+              {authError && (
+                <div className="p-3 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs">
+                  {authError}
                 </div>
-                <div>
-                  <span className="font-mono text-[10px] tracking-[2px] uppercase text-primary block">
-                    Authenticator Verified
-                  </span>
-                  <h2 className="font-display text-lg font-bold text-text-base">
-                    Backup Recovery Codes
-                  </h2>
-                  <p className="text-xs text-text-muted mt-1 leading-relaxed">
-                    Each code works <strong>once</strong> if your phone is lost. They are shown only now.
+              )}
+
+              <div className="flex flex-col sm:flex-row items-center gap-5 p-4 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10">
+                <div className="bg-white p-3 rounded-xl shrink-0">
+                  <QRCode value={buildOtpAuthUri(accountLabel, mandatorySetupSecret)} size={152} />
+                </div>
+                <div className="space-y-2.5 w-full min-w-0">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                    Or enter this key manually
+                  </div>
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-card-base border border-black/10 dark:border-white/10 font-mono text-[11px] text-text-base">
+                    <span className="break-all">
+                      {formatTotpSecretForDisplay(mandatorySetupSecret)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(mandatorySetupSecret, 'key')}
+                      className="text-primary shrink-0 cursor-pointer"
+                      aria-label="Copy setup key"
+                    >
+                      {copiedKey ? <Check size={14} /> : <Copy size={14} />}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-text-muted leading-relaxed">
+                    After saving, your login stays active for <strong>7 days</strong> from your last
+                    login or active time.
                   </p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5 bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-xl p-4 font-mono text-xs sm:text-sm text-text-base text-center">
-                {pendingRecoveryCodes.map((code) => (
+              <div className="space-y-1.5">
+                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                  Enter 6-Digit Code From App
+                </label>
+                <div className="relative">
+                  <Smartphone
+                    size={15}
+                    className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted"
+                  />
+                  <input
+                    required
+                    autoFocus
+                    inputMode="numeric"
+                    value={mandatorySetupCode}
+                    onChange={(e) => setMandatorySetupCode(e.target.value)}
+                    placeholder="123456"
+                    className="w-full pl-10 pr-4 py-3 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none font-mono text-center text-lg tracking-[4px] text-text-base"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={mandatorySetupBusy}
+                className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+              >
+                {mandatorySetupBusy ? (
+                  <Loader2 size={15} className="animate-spin" />
+                ) : (
+                  <ShieldCheck size={15} />
+                )}
+                <span>Verify &amp; Save Authenticator</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="w-full py-2 text-xs font-mono text-text-muted hover:text-text-base cursor-pointer"
+              >
+                Sign Out
+              </button>
+            </form>
+          ) : (
+            <div className="p-6 sm:p-8 space-y-5">
+              <div className="space-y-1.5">
+                <div className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-primary">
+                  <CheckCircle2 size={14} /> Authenticator Saved to Firestore
+                </div>
+                <h2 className="font-display text-xl font-bold text-text-base">
+                  Save Your Backup Recovery Codes
+                </h2>
+                <p className="text-xs text-text-muted leading-relaxed">
+                  Each single-use code lets you sign in if you ever lose access to your phone. Store
+                  them somewhere safe — they will only be shown once.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 font-mono text-xs text-center">
+                {mandatoryRecoveryCodes.map((c) => (
                   <div
-                    key={code}
-                    className="py-1.5 px-2 rounded-lg bg-bg-base/70 border border-primary/20 select-all"
+                    key={c}
+                    className="p-2 rounded-lg bg-black/5 dark:bg-white/5 border border-primary/25 select-all text-text-base"
                   >
-                    {code}
+                    {c}
                   </div>
                 ))}
               </div>
 
-              <div className="flex flex-wrap gap-2.5">
+              <div className="flex gap-2.5">
                 <button
                   type="button"
-                  onClick={() => void copyToClipboard(pendingRecoveryCodes.join('\n'), 'codes')}
-                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-primary/30 bg-primary/10 text-primary font-mono text-xs uppercase tracking-wider hover:bg-primary/20 cursor-pointer"
+                  onClick={() => void copyText(mandatoryRecoveryCodes.join('\n'), 'codes')}
+                  className="flex-1 py-2.5 rounded-xl border border-primary/35 bg-primary/10 text-primary font-mono text-xs uppercase cursor-pointer inline-flex items-center justify-center gap-1.5"
                 >
                   {copiedCodes ? <Check size={14} /> : <Copy size={14} />}
-                  <span>{copiedCodes ? 'Copied' : 'Copy All'}</span>
+                  <span>{copiedCodes ? 'Copied' : 'Copy Codes'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => downloadRecoveryCodesFile(pendingRecoveryCodes)}
-                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-secondary/30 bg-secondary/10 text-secondary font-mono text-xs uppercase tracking-wider hover:bg-secondary/20 cursor-pointer"
+                  onClick={() => {
+                    const blob = new Blob([mandatoryRecoveryCodes.join('\n') + '\n'], {
+                      type: 'text/plain',
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'spatiocore-admin-recovery-codes.txt';
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="flex-1 py-2.5 rounded-xl border border-secondary/35 bg-secondary/10 text-secondary font-mono text-xs uppercase cursor-pointer inline-flex items-center justify-center gap-1.5"
                 >
                   <Download size={14} />
-                  <span>Download .txt</span>
+                  <span>Download</span>
                 </button>
               </div>
 
               <button
                 type="button"
-                onClick={handleEnterDashboardAfterRecoveryCodes}
-                className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 cursor-pointer"
+                onClick={handleFinishMandatorySetup}
+                className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 cursor-pointer flex items-center justify-center gap-2"
               >
-                I Have Saved My Codes — Open Dashboard
+                <ShieldCheck size={15} />
+                <span>I Saved My Codes — Open Dashboard</span>
               </button>
             </div>
-          </div>
-        </TrackerShell>
-      );
-    }
+          )}
+        </div>
+      </TrackerShell>
+    );
+  }
 
-    // Step 2 of First-Time Setup (or Env-Password First Pairing): Pair Google or Microsoft Authenticator
-    if (totpEnrollment) {
-      return (
-        <TrackerShell
-          title="Pair Authenticator App"
-          subtitle="Scan the QR code below with Google Authenticator or Microsoft Authenticator to protect the admin account."
-          badgeText="2FA Setup"
-          serverOffsetMs={serverOffsetMs}
-        >
-          <div className="max-w-lg mx-auto mt-8 bg-card-base border border-primary/35 rounded-2xl overflow-hidden shadow-2xl">
-            <div className="h-1 w-full bg-gradient-to-r from-secondary via-primary to-accent" />
-            <div className="p-6 sm:p-8 space-y-5">
-              <div className="space-y-1">
-                <span className="font-mono text-[10px] tracking-[2px] uppercase text-primary block">
-                  Step 2 of 2 · Google or Microsoft Authenticator
-                </span>
-                <h2 className="font-display text-xl font-bold text-text-base">
-                  Connect Your Authenticator App
-                </h2>
-                <p className="text-xs text-text-muted leading-relaxed">
-                  Open <strong>Google Authenticator</strong> or <strong>Microsoft Authenticator</strong>, tap <strong>+</strong> (Add account → Scan QR code), and scan below for{' '}
-                  <strong className="text-text-base">{totpEnrollment.adminEmail}</strong>.
-                </p>
+  if (authGate === 'totp_verify') {
+    return (
+      <TrackerShell
+        title="Authenticator Verification"
+        subtitle="Enter your 6-digit code from Google or Microsoft Authenticator."
+        badgeText="2FA Check"
+      >
+        <div className="max-w-md mx-auto mt-10 bg-card-base border border-primary/30 rounded-2xl overflow-hidden shadow-2xl">
+          <div className="h-1 w-full bg-gradient-to-r from-primary via-secondary to-accent" />
+          <form onSubmit={handleVerifyTotp} className="p-6 sm:p-8 space-y-5">
+            <h2 className="font-display text-xl font-bold text-text-base">
+              {useRecoveryMode ? 'Enter Recovery Code' : '2-Step Verification'}
+            </h2>
+            {authError && (
+              <div className="p-3 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs">
+                {authError}
               </div>
-
-              {authError && (
-                <div className="p-3.5 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs flex items-start gap-2.5">
-                  <AlertTriangle size={15} className="shrink-0 mt-0.5" />
-                  <span>{authError}</span>
-                </div>
-              )}
-
-              <div className="flex flex-col items-center gap-3 p-5 rounded-2xl bg-white border border-black/10">
-                <QRCode value={totpEnrollment.otpauthUri} size={184} level="M" />
-                <span className="font-mono text-[10px] uppercase tracking-wider text-slate-600">
-                  Works with Google &amp; Microsoft Authenticator
-                </span>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Or enter this setup key manually
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void copyToClipboard(totpEnrollment.totpSecret, 'key')}
-                    className="inline-flex items-center gap-1 font-mono text-[10px] text-primary hover:underline cursor-pointer"
-                  >
-                    {copiedKey ? <Check size={12} /> : <Copy size={12} />}
-                    {copiedKey ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-                <div className="font-mono text-xs sm:text-sm tracking-widest text-text-base break-all select-all">
-                  {totpEnrollment.totpSecretFormatted}
-                </div>
-                {storageMode === 'ephemeral' && envConfigured && !envTotpConfigured && (
-                  <p className="text-[11px] text-amber-300/90 leading-relaxed pt-1 border-t border-black/10 dark:border-white/10">
-                    Optional tip: copy this setup key into your Vercel{' '}
-                    <span className="font-mono">TRACKER_ADMIN_TOTP_SECRET</span> environment variable (no spaces) so your Authenticator pairing stays permanently saved across cold starts.
-                  </p>
-                )}
-              </div>
-
-              <form onSubmit={handleConfirmTotpEnrollment} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Enter 6-Digit Code From App
-                  </label>
-                  <div className="relative">
-                    <Smartphone size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" />
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9\s]{6,7}"
-                      required
-                      autoFocus
-                      maxLength={7}
-                      autoComplete="one-time-code"
-                      value={totpCodeInput}
-                      onChange={(e) => setTotpCodeInput(e.target.value)}
-                      placeholder="123456"
-                      className="w-full pl-10 pr-4 py-3 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-lg font-mono tracking-[6px] text-center text-text-base"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTotpEnrollment(null);
-                      setTotpCodeInput('');
-                      setAuthError(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-3 rounded-xl border border-black/15 dark:border-white/15 text-xs font-mono text-text-muted hover:text-text-base cursor-pointer"
-                  >
-                    <ArrowLeft size={14} /> Back
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={authSubmitting}
-                    className="flex-1 py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    {authSubmitting ? (
-                      <>
-                        <Loader2 size={15} className="animate-spin" />
-                        <span>Verifying…</span>
-                      </>
-                    ) : (
-                      <>
-                        <ShieldCheck size={16} />
-                        <span>Verify &amp; Activate Admin</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </form>
+            )}
+            <div className="relative">
+              <Smartphone size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" />
+              <input
+                required
+                autoFocus
+                value={totpCodeInput}
+                onChange={(e) => setTotpCodeInput(e.target.value)}
+                placeholder={useRecoveryMode ? 'XXXX-XXXX-XXXX' : '123456'}
+                className="w-full pl-10 pr-4 py-3 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none font-mono text-center text-lg tracking-[4px] text-text-base"
+              />
             </div>
-          </div>
-        </TrackerShell>
-      );
-    }
-
-    // Step 2 of Login: Enter 6-digit Authenticator Code (Google or Microsoft) OR Recovery Code
-    if (totpChallenge) {
-      return (
-        <TrackerShell
-          title="Authenticator Verification"
-          subtitle="Enter the 6-digit verification code from Google Authenticator or Microsoft Authenticator."
-          badgeText="2FA Required"
-          serverOffsetMs={serverOffsetMs}
-        >
-          <div className="max-w-md mx-auto mt-8 sm:mt-12 bg-card-base border border-primary/30 rounded-2xl overflow-hidden shadow-2xl">
-            <div className="h-1 w-full bg-gradient-to-r from-primary via-secondary to-accent" />
-            <div className="p-6 sm:p-8 space-y-5">
-              <div className="space-y-1.5">
-                <span className="font-mono text-[10px] tracking-[2px] uppercase text-primary block">
-                  Two-Factor Authentication
-                </span>
-                <h2 className="font-display text-xl font-bold text-text-base">
-                  {useRecoveryCodeMode ? 'Enter Recovery Code' : 'Verify With Authenticator App'}
-                </h2>
-                <p className="text-xs text-text-muted leading-relaxed">
-                  {useRecoveryCodeMode ? (
-                    <>Enter one of your single-use backup codes for <strong className="text-text-base">{totpChallenge.adminEmail}</strong>.</>
-                  ) : (
-                    <>Open <strong>Google Authenticator</strong> or <strong>Microsoft Authenticator</strong> and enter the 6-digit code for <strong className="text-text-base">{totpChallenge.adminEmail}</strong>.</>
-                  )}
-                </p>
-              </div>
-
-              {authError && (
-                <div className="p-3.5 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs flex items-start gap-2.5">
-                  <AlertTriangle size={15} className="shrink-0 mt-0.5" />
-                  <span>{authError}</span>
-                </div>
-              )}
-
-              <form onSubmit={handleVerifyTwoFactor} className="space-y-4">
-                <div className="space-y-1.5">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    {useRecoveryCodeMode ? 'Recovery Code' : '6-Digit Code'}
-                  </label>
-                  <div className="relative">
-                    <Smartphone size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" />
-                    <input
-                      type="text"
-                      required
-                      autoFocus
-                      autoComplete="one-time-code"
-                      inputMode={useRecoveryCodeMode ? 'text' : 'numeric'}
-                      value={totpCodeInput}
-                      onChange={(e) => setTotpCodeInput(e.target.value)}
-                      placeholder={useRecoveryCodeMode ? 'XXXX-XXXX-XXXX' : '123456'}
-                      className={`w-full pl-10 pr-4 py-3 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none font-mono text-center text-text-base ${
-                        useRecoveryCodeMode ? 'text-sm tracking-[2px] uppercase' : 'text-lg tracking-[6px]'
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={authSubmitting}
-                  className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  {authSubmitting ? (
-                    <>
-                      <Loader2 size={15} className="animate-spin" />
-                      <span>Verifying…</span>
-                    </>
-                  ) : (
-                    <>
-                      <ShieldCheck size={16} />
-                      <span>Verify &amp; Sign In</span>
-                    </>
-                  )}
-                </button>
-              </form>
-
-              <div className="pt-3 border-t border-black/10 dark:border-white/10 flex items-center justify-between text-[11px] font-mono">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUseRecoveryCodeMode((v) => !v);
-                    setTotpCodeInput('');
-                    setAuthError(null);
-                  }}
-                  className="text-secondary hover:underline cursor-pointer"
-                >
-                  {useRecoveryCodeMode ? 'Use Authenticator App' : 'Lost phone? Use Recovery Code'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTotpChallenge(null);
-                    setTotpCodeInput('');
-                    setAuthError(null);
-                  }}
-                  className="text-text-muted hover:text-text-base cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
+            <button
+              type="submit"
+              disabled={totpBusy}
+              className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+            >
+              {totpBusy ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
+              <span>Verify &amp; Enter</span>
+            </button>
+            <div className="flex items-center justify-between text-[11px] font-mono">
+              <button
+                type="button"
+                onClick={() => {
+                  setUseRecoveryMode((v) => !v);
+                  setTotpCodeInput('');
+                  setAuthError(null);
+                }}
+                className="text-secondary hover:underline cursor-pointer"
+              >
+                {useRecoveryMode ? 'Use Authenticator Code' : 'Use Recovery Code'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="text-text-muted hover:text-text-base cursor-pointer"
+              >
+                Sign Out
+              </button>
             </div>
-          </div>
-        </TrackerShell>
-      );
-    }
+          </form>
+        </div>
+      </TrackerShell>
+    );
+  }
 
-    // Step 1: First-Time Password Setup OR Normal Password Sign-In
+  if (authGate === 'not_invited' || authGate === 'wrong_role' || authGate === 'deactivated') {
     return (
       <TrackerShell
         title="Tracker Admin Console"
-        subtitle={
-          setupRequired
-            ? 'Set your first-time admin password and pair Google or Microsoft Authenticator.'
-            : 'Administrator sign-in protected by password and Google / Microsoft Authenticator.'
-        }
+        subtitle="Access restriction."
+        badgeText="Admin RBAC"
+      >
+        <div className="max-w-md mx-auto mt-10 bg-card-base border border-amber-500/35 rounded-2xl p-8 text-center space-y-4 shadow-xl">
+          <ShieldAlert size={36} className="text-amber-400 mx-auto" />
+          <h2 className="font-display text-lg font-bold text-text-base">
+            {authGate === 'wrong_role'
+              ? 'Employee Account Detected'
+              : authGate === 'deactivated'
+              ? 'Account Deactivated'
+              : 'Not Authorized as Admin'}
+          </h2>
+          <p className="text-xs text-text-muted leading-relaxed">
+            {authGate === 'wrong_role'
+              ? 'This account is registered as an employee. Open the Employee Work Tracker instead.'
+              : authGate === 'deactivated'
+              ? 'This administrator account has been disabled.'
+              : `No admin permission found for ${firebaseUser?.email || 'this account'}. Authorized bootstrap admin emails: ${BOOTSTRAP_ADMIN_EMAILS.join(', ')}.`}
+          </p>
+          <div className="flex items-center justify-center gap-3 pt-2">
+            {authGate === 'wrong_role' && (
+              <Link
+                to="/work-tracker"
+                className="px-4 py-2 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90"
+              >
+                Open Employee Tracker
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-black/15 dark:border-white/15 text-xs font-mono text-text-base hover:border-primary/40 cursor-pointer"
+            >
+              <LogOut size={13} /> Sign Out
+            </button>
+          </div>
+        </div>
+      </TrackerShell>
+    );
+  }
+
+  if (authGate !== 'authorized' || !adminUser) {
+    return (
+      <TrackerShell
+        title="Tracker Admin Console"
+        subtitle="Manage employees, live shifts, reports, and captures stored in Firebase."
         badgeText="Admin Only"
         serverOffsetMs={serverOffsetMs}
       >
@@ -1186,21 +1577,11 @@ export default function AdminTrackerPage() {
           <div className="p-6 sm:p-8 space-y-6">
             <div className="space-y-1.5">
               <span className="font-mono text-[10px] tracking-[2px] uppercase text-secondary block">
-                {setupRequired
-                  ? 'First-Time Setup · Step 1 of 2'
-                  : totpSetupRequired
-                  ? 'Authenticator Pairing Pending'
-                  : 'Two-Factor Admin Sign In'}
+                Firebase Admin Access
               </span>
-              <h2 className="font-display text-xl font-bold text-text-base">
-                {setupRequired ? 'Set Admin Password' : 'Admin Sign In'}
-              </h2>
+              <h2 className="font-display text-xl font-bold text-text-base">Admin Sign In</h2>
               <p className="text-xs text-text-muted leading-relaxed">
-                {setupRequired
-                  ? 'Create a strong password for the authorized admin email below. Next, you will scan a QR code using Google Authenticator or Microsoft Authenticator to activate the account.'
-                  : totpSetupRequired
-                  ? 'Enter your admin password to continue to Google or Microsoft Authenticator pairing.'
-                  : 'Enter your password first, then verify with Google Authenticator or Microsoft Authenticator.'}
+                Sign in with your username/email and password, or use Google / Microsoft. Your session stays saved for <strong>7 days</strong> and resets every time you return or log in.
               </p>
             </div>
 
@@ -1210,108 +1591,107 @@ export default function AdminTrackerPage() {
                 <span>{authError}</span>
               </div>
             )}
+            {authInfo && (
+              <div className="p-3.5 rounded-xl border border-primary/30 bg-primary/10 text-primary text-xs flex items-start gap-2.5">
+                <CheckCircle2 size={15} className="shrink-0 mt-0.5" />
+                <span>{authInfo}</span>
+              </div>
+            )}
 
-            <form onSubmit={setupRequired ? handleAdminSetupInit : handleAdminLogin} className="space-y-4">
-              {setupRequired && (
-                <div className="space-y-1.5">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Admin Display Name
-                  </label>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={authBusy || oauthBusy !== null}
+                onClick={() => void handleOAuthLogin('google')}
+                className="py-2.5 px-3 rounded-xl border border-primary/30 bg-primary/10 text-text-base font-semibold text-xs hover:bg-primary/20 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {oauthBusy === 'google' ? <Loader2 size={14} className="animate-spin" /> : null}
+                <span>Google Sign In</span>
+              </button>
+              <button
+                type="button"
+                disabled={authBusy || oauthBusy !== null}
+                onClick={() => void handleOAuthLogin('microsoft')}
+                className="py-2.5 px-3 rounded-xl border border-secondary/35 bg-secondary/10 text-text-base font-semibold text-xs hover:bg-secondary/20 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {oauthBusy === 'microsoft' ? <Loader2 size={14} className="animate-spin" /> : null}
+                <span>Microsoft</span>
+              </button>
+            </div>
+
+            <div className="relative flex items-center gap-3">
+              <div className="flex-1 h-px bg-black/10 dark:bg-white/10" />
+              <span className="font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Or username / email
+              </span>
+              <div className="flex-1 h-px bg-black/10 dark:bg-white/10" />
+            </div>
+
+            <form onSubmit={handlePasswordLogin} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                  Admin Username or Email
+                </label>
+                <div className="relative">
+                  <UserIcon size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" />
                   <input
                     type="text"
                     required
-                    minLength={2}
-                    value={setupName}
-                    onChange={(e) => setSetupName(e.target.value)}
-                    placeholder="SpatioCore Admin"
-                    className="w-full px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-                  />
-                </div>
-              )}
-
-              <div className="space-y-1.5">
-                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  Authorized Admin Email
-                </label>
-                <div className="relative">
-                  <Mail size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-primary" />
-                  <input
-                    type="email"
-                    required
-                    readOnly={emailLocked}
-                    value={adminEmail}
-                    onChange={(e) => setAdminEmail(e.target.value)}
-                    placeholder="Enter admin email"
                     autoComplete="username"
-                    className={`w-full pl-10 pr-4 py-2.5 rounded-xl border text-sm font-mono text-text-base focus:outline-none ${
-                      emailLocked
-                        ? 'bg-primary/5 border-primary/25 cursor-default'
-                        : 'bg-black/5 dark:bg-white/5 border-black/15 dark:border-white/15 focus:border-primary'
-                    }`}
+                    value={identifier}
+                    onChange={(e) => setIdentifier(e.target.value)}
+                    placeholder="mehtabahmed.isb@gmail.com or spatiocoretech@outlook.com"
+                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
                   />
                 </div>
               </div>
 
               <div className="space-y-1.5">
                 <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  {setupRequired ? 'Set New Password' : 'Password'}
+                  Password
                 </label>
                 <div className="relative">
                   <Lock size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" />
                   <input
                     type="password"
                     required
-                    minLength={setupRequired ? 8 : 1}
-                    autoComplete={setupRequired ? 'new-password' : 'current-password'}
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                    placeholder={setupRequired ? 'Minimum 8 characters' : 'Enter admin password'}
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter password"
                     className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
                   />
                 </div>
               </div>
 
-              {setupRequired && (
-                <div className="space-y-1.5">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Confirm Password
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    autoComplete="new-password"
-                    value={authConfirmPassword}
-                    onChange={(e) => setAuthConfirmPassword(e.target.value)}
-                    placeholder="Re-enter password"
-                    className="w-full px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-                  />
-                </div>
-              )}
-
               <button
                 type="submit"
-                disabled={authSubmitting}
-                className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 transition-opacity flex items-center justify-center gap-2 cursor-pointer"
+                disabled={authBusy || oauthBusy !== null}
+                className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
               >
-                {authSubmitting ? (
+                {authBusy ? (
                   <>
                     <Loader2 size={15} className="animate-spin" />
-                    <span>{setupRequired ? 'Preparing QR Code…' : 'Checking Password…'}</span>
+                    <span>Signing In…</span>
                   </>
                 ) : (
                   <>
-                    <Smartphone size={16} />
-                    <span>
-                      {setupRequired ? 'Next: Pair Authenticator App' : 'Continue to Authenticator'}
-                    </span>
+                    <ShieldCheck size={16} />
+                    <span>Sign In to Console</span>
                   </>
                 )}
               </button>
             </form>
 
-            <div className="pt-3 border-t border-black/10 dark:border-white/10 text-center font-mono text-[10px] uppercase tracking-wider text-text-muted">
-              Supports Google Authenticator &amp; Microsoft Authenticator
+            <div className="pt-3 border-t border-black/10 dark:border-white/10 flex items-center justify-between text-[11px] font-mono">
+              <button
+                type="button"
+                onClick={() => void handleForgotPassword()}
+                className="text-secondary hover:underline cursor-pointer"
+              >
+                Forgot password?
+              </button>
+              <span className="text-primary">7-Day Saved Login</span>
             </div>
           </div>
         </div>
@@ -1319,399 +1699,410 @@ export default function AdminTrackerPage() {
     );
   }
 
+  // =========================================================================
+  // AUTHORIZED ADMIN CONSOLE
+  // =========================================================================
+
+  const tabs: { id: AdminTab; label: string; icon: React.ReactNode }[] = [
+    { id: 'dashboard', label: 'Live Dashboard', icon: <Activity size={15} /> },
+    { id: 'employees', label: 'Employees & Accounts', icon: <Users size={15} /> },
+    { id: 'reports', label: 'Reports & Captures', icon: <FileBarChart2 size={15} /> },
+    { id: 'settings', label: 'Settings & 2FA', icon: <Settings size={15} /> },
+  ];
+
   return (
     <TrackerShell
-      title="Work Tracker Admin"
-      subtitle="Live attendance status, employee account management, private screenshot timelines, CSV exports, and retention policy."
-      badgeText="Admin RBAC"
+      title="Tracker Admin Console"
+      subtitle={`Signed in as ${adminUser.name} · Real-time Firebase Firestore`}
+      badgeText="Admin"
       serverOffsetMs={serverOffsetMs}
-      userLabel={`${adminUser.name} (Admin)`}
+      userLabel={adminUser.username || adminUser.email}
       onLogout={handleLogout}
-      rightSlot={
-        <button
-          type="button"
-          onClick={() => {
-            void fetchOverview(token);
-            void fetchEmployees(token);
-            if (activeTab === 'reports') void fetchReports(token);
-            if (activeTab === 'settings') void fetchSettings(token);
-          }}
-          className="p-2 rounded-lg border border-black/10 dark:border-white/10 hover:border-primary/40 hover:bg-black/5 dark:hover:bg-white/5 transition-colors cursor-pointer"
-          title="Refresh data"
-          aria-label="Refresh data"
-        >
-          <RefreshCw size={16} className={loadingOverview || loadingReports ? 'animate-spin text-primary' : 'text-text-muted'} />
-        </button>
-      }
     >
       <div className="space-y-6 mt-4">
-        {/* Global Inline Toast Notice */}
         {notice && (
           <div
-            className={`p-3.5 rounded-xl border text-xs sm:text-sm flex items-center justify-between gap-3 ${
+            className={`p-3.5 rounded-xl border text-xs sm:text-sm flex items-center gap-2.5 ${
               notice.type === 'success'
                 ? 'border-primary/35 bg-primary/10 text-primary'
                 : 'border-red-500/35 bg-red-500/10 text-red-400'
             }`}
           >
-            <div className="flex items-center gap-2.5">
-              {notice.type === 'success' ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
-              <span>{notice.text}</span>
-            </div>
-            <button type="button" onClick={() => setNotice(null)} className="cursor-pointer opacity-70 hover:opacity-100">
-              <X size={15} />
-            </button>
+            {notice.type === 'success' ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+            <span>{notice.text}</span>
           </div>
         )}
 
         {/* Navigation Tabs */}
-        <div className="flex flex-wrap items-center gap-2 border-b border-black/10 dark:border-white/10 pb-3">
-          {[
-            { id: 'dashboard' as const, label: 'Live Dashboard', icon: Activity },
-            { id: 'employees' as const, label: 'Employees', icon: Users },
-            { id: 'reports' as const, label: 'Attendance & Screenshots', icon: FileBarChart2 },
-            { id: 'settings' as const, label: 'Retention Settings', icon: Settings },
-          ].map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/10 dark:border-white/10 pb-3">
+          <div className="flex flex-wrap gap-2">
+            {tabs.map((tab) => (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => {
-                  setActiveTab(tab.id);
-                  if (tab.id === 'dashboard') void fetchOverview(token);
-                  if (tab.id === 'employees') void fetchEmployees(token);
-                  if (tab.id === 'reports') void fetchReports(token);
-                  if (tab.id === 'settings') void fetchSettings(token);
-                }}
+                onClick={() => setActiveTab(tab.id)}
                 className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl font-mono text-xs uppercase tracking-wider border transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-primary/15 border-primary/40 text-primary font-bold'
-                    : 'bg-transparent border-transparent text-text-muted hover:text-text-base hover:bg-black/5 dark:hover:bg-white/5'
+                  activeTab === tab.id
+                    ? 'bg-primary text-[#0a0f1e] border-primary font-bold'
+                    : 'bg-card-base border-black/10 dark:border-white/10 text-text-muted hover:text-text-base hover:border-primary/35'
                 }`}
               >
-                <Icon size={15} />
+                {tab.icon}
                 <span>{tab.label}</span>
               </button>
-            );
-          })}
+            ))}
+          </div>
+          {adminUser.sessionExpiresAt && (
+            <span className="font-mono text-[10px] text-text-muted">
+              Saved until {formatPktDateTime(adminUser.sessionExpiresAt)} PKT
+            </span>
+          )}
         </div>
 
-        {/* ============================================================
-            TAB 1: LIVE DASHBOARD
-        ============================================================ */}
+        {/* LIVE DASHBOARD TAB */}
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
-            {/* KPI Row */}
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
-              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-xl p-4">
-                <div className="font-mono text-[10px] uppercase text-text-muted">Total Staff</div>
-                <div className="font-display text-2xl font-bold text-text-base mt-1">
-                  {overview?.kpis.totalEmployees ?? 0}
-                </div>
+            {overviewError && (
+              <div className="p-4 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs">
+                {overviewError}
               </div>
-              <div className="bg-card-base border border-primary/25 rounded-xl p-4">
-                <div className="font-mono text-[10px] uppercase text-primary">Working Now</div>
-                <div className="font-display text-2xl font-bold text-primary mt-1">
+            )}
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-card-base border border-primary/25 rounded-2xl p-5 space-y-1">
+                <div className="flex items-center justify-between text-text-muted">
+                  <span className="font-mono text-[10px] uppercase tracking-wider">Working Now</span>
+                  <Activity size={15} className="text-primary" />
+                </div>
+                <div className="font-mono text-3xl font-bold text-primary">
                   {overview?.kpis.working ?? 0}
                 </div>
               </div>
-              <div className="bg-card-base border border-accent/25 rounded-xl p-4">
-                <div className="font-mono text-[10px] uppercase text-accent">On Break</div>
-                <div className="font-display text-2xl font-bold text-accent mt-1">
+              <div className="bg-card-base border border-accent/25 rounded-2xl p-5 space-y-1">
+                <div className="flex items-center justify-between text-text-muted">
+                  <span className="font-mono text-[10px] uppercase tracking-wider">On Break</span>
+                  <Coffee size={15} className="text-accent" />
+                </div>
+                <div className="font-mono text-3xl font-bold text-accent">
                   {overview?.kpis.onBreak ?? 0}
                 </div>
               </div>
-              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-xl p-4">
-                <div className="font-mono text-[10px] uppercase text-text-muted">Offline</div>
-                <div className="font-display text-2xl font-bold text-text-base mt-1">
-                  {overview?.kpis.offline ?? 0}
+              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-5 space-y-1">
+                <div className="flex items-center justify-between text-text-muted">
+                  <span className="font-mono text-[10px] uppercase tracking-wider">Active Staff</span>
+                  <Users size={15} className="text-secondary" />
+                </div>
+                <div className="font-mono text-3xl font-bold text-text-base">
+                  {overview?.kpis.activeAccounts ?? 0}
+                  <span className="text-sm text-text-muted font-normal">
+                    /{overview?.kpis.totalEmployees ?? 0}
+                  </span>
                 </div>
               </div>
-              <div className="bg-card-base border border-secondary/25 rounded-xl p-4">
-                <div className="font-mono text-[10px] uppercase text-secondary">Screenshots</div>
-                <div className="font-display text-2xl font-bold text-text-base mt-1">
+              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-5 space-y-1">
+                <div className="flex items-center justify-between text-text-muted">
+                  <span className="font-mono text-[10px] uppercase tracking-wider">Captures Today</span>
+                  <HardDrive size={15} className="text-primary" />
+                </div>
+                <div className="font-mono text-3xl font-bold text-text-base">
                   {overview?.kpis.activeScreenshotsStored ?? 0}
                 </div>
-              </div>
-              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-xl p-4">
-                <div className="font-mono text-[10px] uppercase text-text-muted flex items-center gap-1">
-                  <HardDrive size={11} /> Storage
-                </div>
-                <div className="font-mono text-lg font-bold text-text-base mt-1.5">
+                <p className="font-mono text-[10px] text-text-muted">
                   {formatBytes(overview?.kpis.totalStorageBytes ?? 0)}
-                </div>
+                </p>
               </div>
             </div>
 
-            {/* Live Table */}
             <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl overflow-hidden">
-              <div className="px-5 py-4 border-b border-black/10 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-sm font-bold uppercase tracking-wider text-text-base">
-                    Live Attendance Board
-                  </h2>
-                  <p className="font-mono text-[11px] text-text-muted">
-                    {overview ? formatPktDateLabel(overview.todayPkt) : 'Loading…'} · Pakistan Standard Time
-                  </p>
-                </div>
-
-                <label className="inline-flex items-center gap-2 font-mono text-[11px] text-text-muted cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={autoRefresh}
-                    onChange={(e) => setAutoRefresh(e.target.checked)}
-                    className="accent-[#00c9a7]"
-                  />
-                  Auto-refresh (30s)
-                </label>
+              <div className="px-5 py-4 border-b border-black/10 dark:border-white/10 flex items-center justify-between">
+                <h2 className="font-display text-sm font-bold uppercase tracking-wider text-text-base">
+                  Today&apos;s Live Roster · {overview ? formatPktDateLabel(overview.todayPkt) : 'Loading…'}
+                </h2>
+                <span className="font-mono text-[10px] uppercase tracking-wider text-primary flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-primary animate-pulse" />
+                  Live Firestore Sync
+                </span>
               </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-black/5 dark:bg-white/5 font-mono text-[10px] uppercase tracking-wider text-text-muted border-b border-black/10 dark:border-white/10">
-                    <tr>
-                      <th className="px-5 py-3">Employee</th>
-                      <th className="px-4 py-3">Live Status</th>
-                      <th className="px-4 py-3">Screen Share</th>
-                      <th className="px-4 py-3">Today Work</th>
-                      <th className="px-4 py-3">Today Break</th>
-                      <th className="px-4 py-3">Gaps</th>
-                      <th className="px-4 py-3">Last Heartbeat</th>
-                      <th className="px-5 py-3 text-right">Timeline</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-black/10 dark:divide-white/10">
-                    {!overview || overview.employees.length === 0 ? (
+              {!overview ? (
+                <div className="p-10 flex justify-center text-primary">
+                  <Loader2 size={22} className="animate-spin" />
+                </div>
+              ) : overview.employees.length === 0 ? (
+                <div className="p-10 text-center text-sm text-text-muted">
+                  No employees yet. Go to <strong>Employees &amp; Accounts</strong> to create or invite staff.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-black/5 dark:bg-white/5 font-mono text-[10px] uppercase tracking-wider text-text-muted">
                       <tr>
-                        <td colSpan={8} className="px-5 py-10 text-center text-text-muted">
-                          No employees created yet. Open the <strong>Employees</strong> tab to add your first employee account.
-                        </td>
+                        <th className="px-5 py-3">Employee</th>
+                        <th className="px-5 py-3">Status</th>
+                        <th className="px-5 py-3">Screen</th>
+                        <th className="px-5 py-3">Latest Capture</th>
+                        <th className="px-5 py-3">Work Today</th>
+                        <th className="px-5 py-3">Break Today</th>
+                        <th className="px-5 py-3">Captures</th>
+                        <th className="px-5 py-3">Last Heartbeat</th>
                       </tr>
-                    ) : (
-                      overview.employees.map((row) => {
-                        const style = LIVE_STATUS_STYLES[row.liveStatus];
+                    </thead>
+                    <tbody className="divide-y divide-black/10 dark:divide-white/10">
+                      {overview.employees.map((row) => {
+                        const st = LIVE_STATUS_STYLES[row.liveStatus];
                         return (
-                          <tr
-                            key={row.employee.id}
-                            className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors"
-                          >
+                          <tr key={row.employee.id} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
                             <td className="px-5 py-3.5">
-                              <div className="font-semibold text-text-base flex items-center gap-2">
-                                {row.employee.name}
-                                {!row.employee.active && (
-                                  <span className="font-mono text-[9px] uppercase px-1.5 py-0.5 rounded bg-red-500/15 text-red-400 border border-red-500/25">
-                                    Inactive
-                                  </span>
-                                )}
-                              </div>
+                              <div className="font-semibold text-text-base">{row.employee.name}</div>
                               <div className="font-mono text-[10px] text-text-muted">
-                                {row.employee.department} · {row.employee.email}
+                                {row.employee.username || row.employee.email} · {row.employee.department}
                               </div>
                             </td>
-                            <td className="px-4 py-3.5">
+                            <td className="px-5 py-3.5">
                               <span
-                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-mono text-[10px] uppercase ${style.badgeClass}`}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-mono text-[10px] uppercase ${st.badgeClass}`}
                               >
-                                <span className={`w-1.5 h-1.5 rounded-full ${style.dotClass}`} />
-                                {style.label}
+                                <span className={`w-1.5 h-1.5 rounded-full ${st.dotClass}`} />
+                                {st.label}
                               </span>
                             </td>
-                            <td className="px-4 py-3.5">
-                              {row.liveStatus === 'offline' ? (
-                                <span className="text-text-muted font-mono text-[11px]">—</span>
-                              ) : row.sharingActive ? (
-                                <span className="inline-flex items-center gap-1 font-mono text-[11px] text-primary">
-                                  <Monitor size={13} /> Active
+                            <td className="px-5 py-3.5">
+                              {row.sharingActive ? (
+                                <span className="inline-flex items-center gap-1 text-primary font-mono text-[11px]">
+                                  <Monitor size={13} /> Sharing
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 font-mono text-[11px] text-amber-400">
-                                  <MonitorOff size={13} /> Interrupted
+                                <span className="inline-flex items-center gap-1 text-text-muted font-mono text-[11px]">
+                                  <MonitorOff size={13} /> Off
                                 </span>
                               )}
                             </td>
-                            <td className="px-4 py-3.5 font-mono text-text-base tabular-nums">
+                            <td className="px-5 py-3">
+                              {row.latestScreenshot ? (
+                                <PrivateScreenshotThumb
+                                  screenshot={row.latestScreenshot}
+                                  compact
+                                  onOpenFull={(shot, url) =>
+                                    setLightboxShot({
+                                      screenshot: shot,
+                                      blobUrl: url,
+                                      employeeName: row.employee.name,
+                                    })
+                                  }
+                                />
+                              ) : (
+                                <span className="font-mono text-[10px] text-text-muted">No capture yet</span>
+                              )}
+                            </td>
+                            <td className="px-5 py-3.5 font-mono text-text-base">
                               {formatClockTimer(row.todayWorkSeconds)}
                             </td>
-                            <td className="px-4 py-3.5 font-mono text-text-muted tabular-nums">
+                            <td className="px-5 py-3.5 font-mono text-text-muted">
                               {formatClockTimer(row.todayBreakSeconds)}
                             </td>
-                            <td className="px-4 py-3.5 font-mono">
-                              {row.sharingGapCount > 0 ? (
-                                <span className="text-amber-400">{row.sharingGapCount}</span>
-                              ) : (
-                                <span className="text-text-muted">0</span>
-                              )}
+                            <td className="px-5 py-3.5 font-mono text-text-base">
+                              {row.todayScreenshotsCount}
                             </td>
-                            <td className="px-4 py-3.5 font-mono text-[11px] text-text-muted">
+                            <td className="px-5 py-3.5 font-mono text-text-muted">
                               {row.lastHeartbeatAt ? `${formatPktTimeOnly(row.lastHeartbeatAt)} PKT` : '—'}
-                            </td>
-                            <td className="px-5 py-3.5 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setReportEmployeeFilter(row.employee.id);
-                                  setActiveTab('reports');
-                                  void fetchReports(token, row.employee.id, reportStartDate, reportEndDate);
-                                }}
-                                className="font-mono text-[11px] text-primary hover:underline cursor-pointer"
-                              >
-                                View Report →
-                              </button>
                             </td>
                           </tr>
                         );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
+
+            {/* Latest Live Captures Gallery */}
+            {overview && (
+              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl overflow-hidden">
+                <div className="px-5 py-4 border-b border-black/10 dark:border-white/10 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Camera size={15} className="text-primary" />
+                    <h2 className="font-display text-sm font-bold uppercase tracking-wider text-text-base">
+                      Latest Screen Captures Today
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('reports')}
+                    className="font-mono text-[10px] uppercase tracking-wider text-secondary hover:underline cursor-pointer"
+                  >
+                    Open Full Reports &amp; Captures →
+                  </button>
+                </div>
+                {overview.recentScreenshots.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-text-muted">
+                    No screen captures recorded today yet. Captures appear here automatically in real time as employees start, break, resume, or stop work.
+                  </div>
+                ) : (
+                  <div className="p-5 space-y-3">
+                    {overview.recentScreenshots.some(
+                      (sh) =>
+                        (sh.storageBackend !== 'server_private' &&
+                          sh.storageBackend !== 'firebase_storage') ||
+                        !sh.downloadUrl
+                    ) && (
+                      <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-300 text-xs flex items-start gap-2">
+                        <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                        <span>
+                          Older captures recorded metadata only. New screen captures are now stored securely in the local <code className="font-mono">private_data/screenshots</code> folder and load directly here.
+                        </span>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                      {overview.recentScreenshots.map((sh) => (
+                        <div key={sh.id} className="space-y-1.5">
+                          <PrivateScreenshotThumb
+                            screenshot={sh}
+                            caption={sh.employeeName}
+                            onOpenFull={(shot, url) =>
+                              setLightboxShot({
+                                screenshot: shot,
+                                blobUrl: url,
+                                employeeName: sh.employeeName,
+                              })
+                            }
+                          />
+                          <div className="px-0.5">
+                            <div className="text-[11px] font-semibold text-text-base truncate">
+                              {sh.employeeName}
+                            </div>
+                            <div className="font-mono text-[9px] text-text-muted">
+                              {formatPktTimeOnly(sh.capturedAt)} PKT
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
-        {/* ============================================================
-            TAB 2: EMPLOYEES MANAGEMENT
-        ============================================================ */}
+        {/* EMPLOYEES & ACCOUNTS TAB */}
         {activeTab === 'employees' && (
-          <div className="space-y-5">
+          <div className="space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="font-display text-base font-bold uppercase tracking-wider text-text-base">
-                  Employee Accounts
+                <h2 className="font-display text-base font-bold text-text-base">
+                  Employees &amp; Accounts
                 </h2>
                 <p className="text-xs text-text-muted">
-                  Only administrators can create, edit, deactivate, or reset employee passwords.
+                  All accounts and invites are stored in Firebase Firestore with 7-day rolling login sessions.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={openAddEmployeeModal}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90 cursor-pointer"
-              >
-                <UserPlus size={15} />
-                <span>Add Employee</span>
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90 cursor-pointer"
+                >
+                  <UserPlus size={15} /> Create Login Account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowInviteModal(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-secondary/40 bg-secondary/10 text-secondary font-bold text-xs uppercase tracking-wider hover:bg-secondary/20 cursor-pointer"
+                >
+                  <Mail size={15} /> Invite Google/MS Email
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void loadEmployees()}
+                  className="p-2.5 rounded-xl border border-black/15 dark:border-white/15 hover:border-primary/40 cursor-pointer"
+                  aria-label="Refresh list"
+                >
+                  <RefreshCw size={15} className={loadingEmployees ? 'animate-spin' : ''} />
+                </button>
+              </div>
             </div>
 
             <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-black/5 dark:bg-white/5 font-mono text-[10px] uppercase tracking-wider text-text-muted border-b border-black/10 dark:border-white/10">
-                    <tr>
-                      <th className="px-5 py-3">Name &amp; Title</th>
-                      <th className="px-4 py-3">Email</th>
-                      <th className="px-4 py-3">Department</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3">Consent</th>
-                      <th className="px-4 py-3">Last Login</th>
-                      <th className="px-5 py-3 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-black/10 dark:divide-white/10">
-                    {loadingEmployees && employees.length === 0 ? (
+              <div className="px-5 py-3.5 border-b border-black/10 dark:border-white/10 font-mono text-[11px] uppercase tracking-wider text-text-muted">
+                Registered Employees ({employees.length})
+              </div>
+              {employees.length === 0 ? (
+                <div className="p-8 text-center text-xs text-text-muted">
+                  No employee accounts yet. Click <strong>Create Login Account</strong> to add one.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-black/5 dark:bg-white/5 font-mono text-[10px] uppercase tracking-wider text-text-muted">
                       <tr>
-                        <td colSpan={7} className="py-10 text-center text-primary">
-                          <Loader2 size={20} className="animate-spin mx-auto" />
-                        </td>
+                        <th className="px-5 py-3">Name &amp; Login</th>
+                        <th className="px-5 py-3">Department / Title</th>
+                        <th className="px-5 py-3">Status</th>
+                        <th className="px-5 py-3">Last Login (PKT)</th>
+                        <th className="px-5 py-3">Session Expires</th>
+                        <th className="px-5 py-3 text-right">Actions</th>
                       </tr>
-                    ) : employees.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="py-10 text-center text-text-muted">
-                          No employee accounts yet. Click <strong>Add Employee</strong> to create one.
-                        </td>
-                      </tr>
-                    ) : (
-                      employees.map((emp) => (
-                        <tr key={emp.id} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
+                    </thead>
+                    <tbody className="divide-y divide-black/10 dark:divide-white/10">
+                      {employees.map((emp) => (
+                        <tr key={emp.id}>
                           <td className="px-5 py-3.5">
                             <div className="font-semibold text-text-base">{emp.name}</div>
-                            <div className="text-[11px] text-text-muted">{emp.jobTitle}</div>
+                            <div className="font-mono text-[10px] text-text-muted">
+                              {emp.username ? `@${emp.username} · ` : ''}
+                              {emp.email}
+                            </div>
                           </td>
-                          <td className="px-4 py-3.5 font-mono text-[11px] text-text-muted">{emp.email}</td>
-                          <td className="px-4 py-3.5 text-text-base">{emp.department}</td>
-                          <td className="px-4 py-3.5">
-                            <span
-                              className={`inline-flex px-2 py-0.5 rounded font-mono text-[10px] uppercase border ${
-                                emp.active
-                                  ? 'bg-primary/10 text-primary border-primary/25'
-                                  : 'bg-red-500/10 text-red-400 border-red-500/25'
-                              }`}
-                            >
-                              {emp.active ? 'Active' : 'Deactivated'}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3.5 font-mono text-[11px]">
-                            {emp.consentAccepted ? (
-                              <span className="text-primary">Accepted</span>
-                            ) : (
-                              <span className="text-text-muted">Pending</span>
-                            )}
-                          </td>
-                          <td className="px-4 py-3.5 font-mono text-[11px] text-text-muted">
-                            {emp.lastLoginAt ? `${formatPktDateTime(emp.lastLoginAt)} PKT` : 'Never'}
+                          <td className="px-5 py-3.5 text-text-muted">
+                            {emp.department} · {emp.jobTitle}
                           </td>
                           <td className="px-5 py-3.5">
-                            <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                            <span
+                              className={`inline-flex px-2 py-0.5 rounded-full font-mono text-[10px] uppercase border ${
+                                emp.active
+                                  ? 'bg-primary/15 text-primary border-primary/30'
+                                  : 'bg-red-500/15 text-red-400 border-red-500/30'
+                              }`}
+                            >
+                              {emp.active ? 'Active' : 'Paused'}
+                            </span>
+                          </td>
+                          <td className="px-5 py-3.5 font-mono text-[11px] text-text-muted">
+                            {emp.lastLoginAt ? formatPktDateTime(emp.lastLoginAt) : 'Never'}
+                          </td>
+                          <td className="px-5 py-3.5 font-mono text-[11px] text-text-muted">
+                            {emp.sessionExpiresAt ? formatPktDateTime(emp.sessionExpiresAt) : '—'}
+                          </td>
+                          <td className="px-5 py-3.5">
+                            <div className="flex items-center justify-end gap-2">
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setEmpForm({
+                                  setEditingEmployee(emp);
+                                  setEditForm({
                                     name: emp.name,
-                                    email: emp.email,
                                     department: emp.department,
                                     jobTitle: emp.jobTitle,
-                                    password: '',
                                   });
-                                  setEditingEmployee(emp);
                                 }}
-                                className="p-1.5 rounded-lg border border-black/15 dark:border-white/15 hover:border-primary/40 text-text-muted hover:text-primary cursor-pointer"
-                                title="Edit Employee"
+                                className="p-1.5 rounded-lg border border-black/15 dark:border-white/15 hover:border-primary/40 cursor-pointer"
+                                title="Edit employee"
                               >
                                 <Edit3 size={14} />
                               </button>
-
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setNewPasswordInput('');
-                                  setResetPasswordEmployee(emp);
-                                }}
-                                className="p-1.5 rounded-lg border border-black/15 dark:border-white/15 hover:border-secondary/40 text-text-muted hover:text-secondary cursor-pointer"
-                                title="Reset Password"
-                              >
-                                <KeyRound size={14} />
-                              </button>
-
                               {confirmToggleId === emp.id ? (
-                                <div className="inline-flex items-center gap-1 bg-black/10 dark:bg-white/10 px-2 py-1 rounded-lg">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleToggleEmployeeActive(emp)}
-                                    className="font-mono text-[10px] text-red-400 hover:underline cursor-pointer"
-                                  >
-                                    Confirm
-                                  </button>
-                                  <span className="text-text-muted">/</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmToggleId(null)}
-                                    className="font-mono text-[10px] text-text-muted hover:text-text-base cursor-pointer"
-                                  >
-                                    Cancel
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleEmployeeActive(emp)}
+                                  className="px-2.5 py-1 rounded-lg bg-red-500 text-white font-mono text-[10px] uppercase cursor-pointer"
+                                >
+                                  Confirm
+                                </button>
                               ) : (
                                 <button
                                   type="button"
                                   onClick={() => setConfirmToggleId(emp.id)}
-                                  className={`p-1.5 rounded-lg border cursor-pointer ${
-                                    emp.active
-                                      ? 'border-black/15 dark:border-white/15 text-text-muted hover:text-red-400 hover:border-red-500/40'
-                                      : 'border-primary/30 text-primary hover:bg-primary/10'
-                                  }`}
-                                  title={emp.active ? 'Deactivate Account' : 'Reactivate Account'}
+                                  className="p-1.5 rounded-lg border border-black/15 dark:border-white/15 hover:border-amber-400/50 cursor-pointer"
+                                  title={emp.active ? 'Deactivate' : 'Reactivate'}
                                 >
                                   {emp.active ? <UserX size={14} /> : <UserCheck size={14} />}
                                 </button>
@@ -1719,524 +2110,487 @@ export default function AdminTrackerPage() {
                             </div>
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
+
+            {invites.length > 0 && (
+              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-black/10 dark:border-white/10 font-mono text-[11px] uppercase tracking-wider text-text-muted">
+                  Email Invites ({invites.length})
+                </div>
+                <div className="divide-y divide-black/10 dark:divide-white/10">
+                  {invites.map((inv) => (
+                    <div key={inv.emailHash} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                      <div>
+                        <div className="font-semibold text-text-base">
+                          {inv.name} <span className="font-mono text-[10px] text-primary uppercase">({inv.role})</span>
+                        </div>
+                        <div className="font-mono text-[10px] text-text-muted">
+                          {inv.email} · {inv.department} · {inv.jobTitle}
+                          {inv.claimedByUid ? ' · Claimed' : ' · Pending'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleInvite(inv)}
+                          className="p-1.5 rounded-lg border border-black/15 dark:border-white/15 hover:border-primary/40 cursor-pointer"
+                          title={inv.active ? 'Pause invite' : 'Resume invite'}
+                        >
+                          {inv.active ? <PauseCircle size={14} /> : <PlayCircle size={14} />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteInvite(inv)}
+                          className="p-1.5 rounded-lg border border-red-500/30 text-red-400 hover:bg-red-500/10 cursor-pointer"
+                          title="Delete invite"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* ============================================================
-            TAB 3: ATTENDANCE TIMELINE & PRIVATE SCREENSHOTS
-        ============================================================ */}
+        {/* REPORTS & CAPTURES TAB */}
         {activeTab === 'reports' && (
           <div className="space-y-6">
-            {/* Filters Bar */}
             <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-5 flex flex-wrap items-end gap-4">
-              <div className="flex-1 min-w-[180px] space-y-1">
+              <div className="space-y-1.5">
                 <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
                   Employee
                 </label>
                 <select
                   value={reportEmployeeFilter}
                   onChange={(e) => setReportEmployeeFilter(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base focus:border-primary focus:outline-none"
+                  className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
                 >
-                  <option value="all" className="bg-[#0a0f1e]">All Employees</option>
+                  <option value="all">All Employees</option>
                   {employees.map((e) => (
-                    <option key={e.id} value={e.id} className="bg-[#0a0f1e]">
-                      {e.name} ({e.department})
+                    <option key={e.id} value={e.id}>
+                      {e.name}
                     </option>
                   ))}
                 </select>
               </div>
-
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  From Date (PKT)
+                  Start Date (PKT)
                 </label>
                 <input
                   type="date"
                   value={reportStartDate}
                   onChange={(e) => setReportStartDate(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base focus:border-primary focus:outline-none"
+                  className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
                 />
               </div>
-
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  To Date (PKT)
+                  End Date (PKT)
                 </label>
                 <input
                   type="date"
                   value={reportEndDate}
                   onChange={(e) => setReportEndDate(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base focus:border-primary focus:outline-none"
+                  className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
                 />
               </div>
-
               <button
                 type="button"
-                onClick={() => void fetchReports(token, reportEmployeeFilter, reportStartDate, reportEndDate)}
+                onClick={() => void loadReports()}
+                disabled={loadingReports}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90 cursor-pointer"
               >
-                <Calendar size={14} />
-                <span>Apply Filter</span>
+                {loadingReports ? <Loader2 size={14} className="animate-spin" /> : <Calendar size={14} />}
+                <span>Load Report</span>
               </button>
-
               <button
                 type="button"
-                disabled={exportingCsv}
-                onClick={() => void handleExportCsv()}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-primary/35 bg-primary/10 text-primary font-bold text-xs uppercase tracking-wider hover:bg-primary/20 disabled:opacity-50 cursor-pointer"
+                onClick={handleExportCsv}
+                disabled={!reports || reports.sessions.length === 0}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-secondary/40 bg-secondary/10 text-secondary font-bold text-xs uppercase tracking-wider hover:bg-secondary/20 disabled:opacity-45 cursor-pointer"
               >
-                {exportingCsv ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                <Download size={14} />
                 <span>Export CSV</span>
               </button>
             </div>
 
-            {/* Totals Summary Strip */}
             {reports && (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-xl p-4">
-                  <span className="font-mono text-[10px] uppercase text-text-muted">Sessions Matched</span>
-                  <div className="font-display text-xl font-bold text-text-base mt-1">
+                <div className="bg-card-base border border-primary/20 rounded-2xl p-4">
+                  <div className="font-mono text-[10px] uppercase text-text-muted">Total Work</div>
+                  <div className="font-mono text-2xl font-bold text-primary mt-1">
+                    {formatHumanDuration(reports.totalWorkSeconds)}
+                  </div>
+                </div>
+                <div className="bg-card-base border border-accent/20 rounded-2xl p-4">
+                  <div className="font-mono text-[10px] uppercase text-text-muted">Total Break</div>
+                  <div className="font-mono text-2xl font-bold text-accent mt-1">
+                    {formatHumanDuration(reports.totalBreakSeconds)}
+                  </div>
+                </div>
+                <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-4">
+                  <div className="font-mono text-[10px] uppercase text-text-muted">Sessions</div>
+                  <div className="font-mono text-2xl font-bold text-text-base mt-1">
                     {reports.sessions.length}
                   </div>
                 </div>
-                <div className="bg-card-base border border-primary/25 rounded-xl p-4 flex items-center justify-between">
-                  <div>
-                    <span className="font-mono text-[10px] uppercase text-primary">Total Work Time</span>
-                    <div className="font-mono text-xl font-bold text-text-base mt-1">
-                      {formatClockTimer(reports.totalWorkSeconds)}
-                    </div>
-                  </div>
-                  <Clock size={20} className="text-primary" />
-                </div>
-                <div className="bg-card-base border border-accent/25 rounded-xl p-4 flex items-center justify-between">
-                  <div>
-                    <span className="font-mono text-[10px] uppercase text-accent">Total Break Time</span>
-                    <div className="font-mono text-xl font-bold text-text-base mt-1">
-                      {formatClockTimer(reports.totalBreakSeconds)}
-                    </div>
-                  </div>
-                  <Coffee size={20} className="text-accent" />
-                </div>
               </div>
             )}
 
-            {/* Sessions & Timelines */}
-            {loadingReports ? (
-              <div className="py-16 text-center text-primary">
-                <Loader2 size={26} className="animate-spin mx-auto" />
-              </div>
-            ) : !reports || reports.sessions.length === 0 ? (
-              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-10 text-center text-sm text-text-muted">
-                No work sessions found for the selected employee and date range.
-              </div>
-            ) : (
-              <div className="space-y-5">
-                {reports.sessions.map((session) => (
+            <div className="space-y-4">
+              {!reports || reports.sessions.length === 0 ? (
+                <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-10 text-center text-sm text-text-muted">
+                  No sessions found for the selected date range.
+                </div>
+              ) : (
+                reports.sessions.map((s) => (
                   <div
-                    key={session.id}
-                    className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl overflow-hidden"
+                    key={s.id}
+                    className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-5 space-y-4"
                   >
-                    {/* Session Header */}
-                    <div className="px-5 py-4 border-b border-black/10 dark:border-white/10 flex flex-wrap items-center justify-between gap-3 bg-black/[0.02] dark:bg-white/[0.02]">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <h3 className="font-display text-sm font-bold text-text-base">
-                            {session.employeeName}
-                          </h3>
-                          <span className="font-mono text-[10px] text-text-muted">
-                            {session.department}
-                          </span>
-                          <span
-                            className={`font-mono text-[10px] uppercase px-2 py-0.5 rounded border ${
-                              session.status === 'working'
-                                ? 'bg-primary/15 text-primary border-primary/30'
-                                : session.status === 'on_break'
-                                ? 'bg-accent/15 text-accent border-accent/30'
-                                : 'bg-slate-500/15 text-slate-300 border-slate-500/25'
-                            }`}
-                          >
-                            {session.status.replace('_', ' ')}
-                          </span>
-                          {session.stopReason === 'timeout' && (
-                            <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                              Auto-stopped (timeout)
-                            </span>
-                          )}
+                        <div className="font-display font-bold text-text-base">{s.employeeName}</div>
+                        <div className="font-mono text-[11px] text-text-muted">
+                          {s.datePkt} · {formatPktTimeOnly(s.startedAt)} →{' '}
+                          {s.stoppedAt ? formatPktTimeOnly(s.stoppedAt) : 'Active'} PKT · {s.department}
                         </div>
-                        <p className="font-mono text-[11px] text-text-muted mt-1">
-                          {formatPktDateLabel(session.datePkt)} · Start {formatPktTimeOnly(session.startedAt)} PKT →{' '}
-                          {session.stoppedAt ? `${formatPktTimeOnly(session.stoppedAt)} PKT` : 'Active'}
-                        </p>
                       </div>
-
                       <div className="flex items-center gap-4 font-mono text-xs">
-                        <div>
-                          <span className="text-text-muted">Work: </span>
-                          <strong className="text-primary">{formatClockTimer(session.computedWorkSeconds)}</strong>
-                        </div>
-                        <div>
-                          <span className="text-text-muted">Break: </span>
-                          <strong className="text-accent">{formatClockTimer(session.computedBreakSeconds)}</strong>
-                        </div>
-                        {session.sharingGapCount > 0 && (
-                          <div className="text-amber-400">
-                            {session.sharingGapCount} gap{session.sharingGapCount > 1 ? 's' : ''}
-                          </div>
-                        )}
+                        <span className="text-primary">Work: {formatClockTimer(s.computedWorkSeconds)}</span>
+                        <span className="text-accent">Break: {formatClockTimer(s.computedBreakSeconds)}</span>
                       </div>
                     </div>
 
-                    <div className="p-5 grid grid-cols-1 lg:grid-cols-2 gap-6">
-                      {/* Event Timeline */}
-                      <div>
-                        <h4 className="font-mono text-[10px] uppercase tracking-wider text-text-muted mb-3">
-                          Shift Event Timeline (PKT)
-                        </h4>
-                        <div className="space-y-2.5 border-l border-primary/25 pl-4">
-                          {session.events.map((ev) => (
-                            <div key={ev.id} className="relative text-xs">
-                              <span
-                                className={`absolute -left-[21px] top-1 w-2.5 h-2.5 rounded-full border-2 border-bg-base ${
-                                  ev.type === 'sharing_gap_start' || ev.type === 'auto_stop_timeout'
-                                    ? 'bg-amber-400'
-                                    : ev.type === 'break_start'
-                                    ? 'bg-accent'
-                                    : ev.type === 'stop_work'
-                                    ? 'bg-red-400'
-                                    : 'bg-primary'
-                                }`}
-                              />
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-semibold text-text-base">
-                                  {getEventLabel(ev.type)}
-                                </span>
-                                <span className="font-mono text-[10px] text-text-muted">
-                                  {formatPktTimeOnly(ev.timestamp)} PKT
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-text-muted mt-0.5">
-                                {ev.note}
-                                {typeof ev.gapSeconds === 'number' && ` (${formatHumanDuration(ev.gapSeconds)})`}
-                              </p>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* Private Screenshot Strip */}
-                      <div>
-                        <h4 className="font-mono text-[10px] uppercase tracking-wider text-text-muted mb-3">
-                          Private Screenshots ({session.screenshots.length})
-                        </h4>
-                        {session.screenshots.length === 0 ? (
-                          <p className="text-xs text-text-muted italic">
-                            No screenshots recorded for this session.
-                          </p>
-                        ) : (
-                          <div className="flex flex-wrap gap-3">
-                            {session.screenshots.map((shot) => (
-                              <div key={shot.id} className="shrink-0">
-                                <PrivateScreenshotThumb
-                                  screenshot={shot}
-                                  adminToken={token}
-                                  onOpenFull={(s, blobUrl) =>
-                                    setLightboxShot({
-                                      screenshot: s,
-                                      blobUrl,
-                                      employeeName: session.employeeName,
-                                    })
-                                  }
-                                />
-                              </div>
-                            ))}
+                    {s.screenshots.length > 0 && (
+                      <div className="flex flex-wrap gap-3 pt-2 border-t border-black/10 dark:border-white/10">
+                        {s.screenshots.map((sh) => (
+                          <div key={sh.id}>
+                            <PrivateScreenshotThumb
+                              screenshot={sh}
+                              onOpenFull={(shot, url) =>
+                                setLightboxShot({
+                                  screenshot: shot,
+                                  blobUrl: url,
+                                  employeeName: s.employeeName,
+                                })
+                              }
+                            />
                           </div>
-                        )}
+                        ))}
                       </div>
-                    </div>
+                    )}
                   </div>
-                ))}
-              </div>
-            )}
+                ))
+              )}
+            </div>
           </div>
         )}
 
-        {/* ============================================================
-            TAB 4: RETENTION & SYSTEM SETTINGS
-        ============================================================ */}
+        {/* SETTINGS & 2FA TAB */}
         {activeTab === 'settings' && (
-          <div className="max-w-2xl space-y-6">
-            {storageMode === 'ephemeral' && (
-              <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 text-xs text-amber-200 space-y-1.5">
-                <div className="font-display font-bold uppercase tracking-wider text-amber-300">
-                  Temporary Serverless Storage Active
-                </div>
-                <p className="text-amber-100/90 leading-relaxed">
-                  This deployment is running on Vercel serverless storage, which resets on cold starts.
-                  {!hasPersistentSecret && ' Add a signing secret (or admin password) in your hosting environment variables so sessions stay valid across instances.'}{' '}
-                  For permanent employee records, attendance history, and screenshots, host{' '}
-                  <span className="font-mono">server.ts</span> on a persistent Node.js server and set{' '}
-                  <span className="font-mono">TRACKER_BACKEND_URL</span> on Vercel. See{' '}
-                  <span className="font-mono">TRACKER_PRODUCTION_SETUP.md</span> for step-by-step instructions.
-                </p>
-              </div>
-            )}
-
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <form
               onSubmit={handleSaveSettings}
-              className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-6 space-y-5"
+              className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-6 space-y-4"
             >
-              <div>
-                <h2 className="font-display text-base font-bold uppercase tracking-wider text-text-base">
-                  Screenshot Retention &amp; Timeout Policy
-                </h2>
-                <p className="text-xs text-text-muted mt-1">
-                  Configure how long screenshots are kept in private storage before permanent auto-deletion, and how long an unreachable session waits before auto-stopping at the last heartbeat.
-                </p>
+              <h2 className="font-display text-base font-bold text-text-base">Tracker Policies</h2>
+              <div className="space-y-1.5">
+                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                  Screenshot Auto-Delete (days)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={retentionDaysInput}
+                  onChange={(e) => setRetentionDaysInput(Number(e.target.value))}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+                />
               </div>
-
-              <div className="grid sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Auto-Delete Screenshots After (Days)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={365}
-                    required
-                    value={retentionDaysInput}
-                    onChange={(e) => setRetentionDaysInput(Number(e.target.value))}
-                    className="w-full px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm font-mono text-text-base"
-                  />
-                  <p className="text-[11px] text-text-muted">Default: 30 days (allowed: 1–365).</p>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Inactivity Auto-Stop Timeout (Minutes)
-                  </label>
-                  <input
-                    type="number"
-                    min={2}
-                    max={60}
-                    required
-                    value={timeoutMinutesInput}
-                    onChange={(e) => setTimeoutMinutesInput(Number(e.target.value))}
-                    className="w-full px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm font-mono text-text-base"
-                  />
-                  <p className="text-[11px] text-text-muted">
-                    Prevents endless hours if browser closes or internet drops.
-                  </p>
-                </div>
+              <div className="space-y-1.5">
+                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                  Inactivity Auto-Stop Timeout (minutes)
+                </label>
+                <input
+                  type="number"
+                  min={2}
+                  max={60}
+                  value={timeoutMinutesInput}
+                  onChange={(e) => setTimeoutMinutesInput(Number(e.target.value))}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+                />
               </div>
-
-              <div className="flex flex-wrap items-center gap-3 pt-2">
+              <div className="flex flex-wrap gap-2.5 pt-2">
                 <button
                   type="submit"
                   disabled={savingSettings}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  className="px-5 py-2.5 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90 disabled:opacity-50 cursor-pointer"
                 >
-                  {savingSettings ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
-                  <span>Save Policy</span>
+                  {savingSettings ? 'Saving…' : 'Save Policies'}
                 </button>
-
                 <button
                   type="button"
                   disabled={cleaningUp}
-                  onClick={() => void handleRunCleanupNow()}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 font-bold text-xs uppercase tracking-wider hover:bg-red-500/20 disabled:opacity-50 cursor-pointer"
+                  onClick={() => void handleRunCleanup()}
+                  className="px-5 py-2.5 rounded-xl border border-secondary/40 bg-secondary/10 text-secondary font-bold text-xs uppercase tracking-wider hover:bg-secondary/20 disabled:opacity-50 cursor-pointer"
                 >
-                  {cleaningUp ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
-                  <span>Run Cleanup Now</span>
+                  {cleaningUp ? 'Cleaning…' : 'Cleanup Expired Now'}
                 </button>
               </div>
-
-              {settings && (
-                <div className="pt-4 border-t border-black/10 dark:border-white/10 font-mono text-[11px] text-text-muted space-y-1">
-                  <div>
-                    Last cleanup run:{' '}
-                    {settings.lastCleanupAt ? `${formatPktDateTime(settings.lastCleanupAt)} PKT` : 'Not run yet'}
-                  </div>
-                  <div>
-                    Deleted on last run: {settings.lastCleanupDeletedCount ?? 0} screenshot(s)
-                  </div>
-                  <div>Active consent version: {settings.consentVersion}</div>
-                </div>
+              {settings?.lastCleanupAt && (
+                <p className="font-mono text-[10px] text-text-muted">
+                  Last cleanup: {formatPktDateTime(settings.lastCleanupAt)} PKT ({settings.lastCleanupDeletedCount || 0} deleted)
+                </p>
               )}
             </form>
 
-            {/* Admin Two-Factor Authentication Security Card */}
-            <div className="bg-card-base border border-primary/25 rounded-2xl p-6 space-y-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-base font-bold uppercase tracking-wider text-text-base flex items-center gap-2">
-                    <Smartphone size={17} className="text-primary" />
-                    <span>Admin Authenticator 2FA</span>
-                  </h2>
-                  <p className="text-xs text-text-muted mt-1">
-                    Account: <span className="font-mono text-text-base">{adminUser.email}</span>
+            <div className="space-y-6">
+              {/* Saved Login & Session Info */}
+              <div className="bg-card-base border border-primary/25 rounded-2xl p-6 space-y-3">
+                <div className="flex items-center gap-2 text-primary font-mono text-[10px] uppercase tracking-wider">
+                  <Clock size={14} /> Rolling 7-Day Session (last login or active time)
+                </div>
+                <p className="text-xs text-text-muted leading-relaxed">
+                  Every user&apos;s login stays saved for <strong>7 days</strong> from their last login or active time across browser restarts, and resets automatically while active.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 text-xs">
+                  <div className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10">
+                    <div className="font-mono text-[10px] uppercase text-text-muted">Auth Provider</div>
+                    <div className="font-semibold text-text-base capitalize mt-0.5">
+                      {adminUser.lastAuthProvider || (firebaseUser ? detectAuthProvider(firebaseUser) : 'password')}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10">
+                    <div className="font-mono text-[10px] uppercase text-text-muted">Authenticator</div>
+                    <div className="font-semibold text-primary mt-0.5">
+                      {adminUser.totpEnabled ? 'Required & Active' : 'Setup Pending'}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10">
+                    <div className="font-mono text-[10px] uppercase text-text-muted">Last Login</div>
+                    <div className="font-mono text-[11px] text-text-base mt-0.5">
+                      {adminUser.lastLoginAt ? `${formatPktDateTime(adminUser.lastLoginAt)} PKT` : '—'}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10">
+                    <div className="font-mono text-[10px] uppercase text-text-muted">Last Active</div>
+                    <div className="font-mono text-[11px] text-text-base mt-0.5">
+                      {adminUser.lastActiveAt ? `${formatPktDateTime(adminUser.lastActiveAt)} PKT` : 'Active now'}
+                    </div>
+                  </div>
+                </div>
+                {adminUser.sessionExpiresAt && (
+                  <p className="font-mono text-xs text-text-base pt-1">
+                    Session expires: {formatPktDateTime(adminUser.sessionExpiresAt)} PKT
                   </p>
-                </div>
-                <span className="font-mono text-[10px] uppercase tracking-wider px-2.5 py-1 rounded-full bg-primary/15 text-primary border border-primary/30">
-                  {adminUser.totpEnabled ? 'Active (Google / Microsoft)' : 'Not Enabled'}
-                </span>
+                )}
               </div>
 
-              <div className="text-xs text-text-muted bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 rounded-xl p-3.5 font-mono">
-                Remaining one-time recovery codes:{' '}
-                <strong className="text-text-base">{adminUser.recoveryCodesRemaining ?? 0}</strong>
-              </div>
-
-              {/* Newly Generated Recovery Codes Inline Display */}
-              {pendingRecoveryCodes && !pendingSessionAfterCodes && (
-                <div className="p-4 rounded-xl border border-primary/35 bg-primary/5 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[10px] uppercase tracking-wider text-primary font-bold">
-                      New Recovery Codes (Save Now — Shown Once)
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setPendingRecoveryCodes(null)}
-                      className="text-text-muted hover:text-text-base cursor-pointer"
-                    >
-                      <X size={15} />
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 font-mono text-xs text-center">
-                    {pendingRecoveryCodes.map((code) => (
-                      <div key={code} className="py-1 px-2 rounded bg-bg-base/80 border border-primary/20 select-all">
-                        {code}
-                      </div>
-                    ))}
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void copyToClipboard(pendingRecoveryCodes.join('\n'), 'codes')}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-primary/30 bg-primary/10 text-primary font-mono text-[11px] cursor-pointer"
-                    >
-                      {copiedCodes ? <Check size={12} /> : <Copy size={12} />}
-                      {copiedCodes ? 'Copied' : 'Copy All'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => downloadRecoveryCodesFile(pendingRecoveryCodes)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-secondary/30 bg-secondary/10 text-secondary font-mono text-[11px] cursor-pointer"
-                    >
-                      <Download size={12} /> Download .txt
-                    </button>
-                  </div>
+              {/* Link Password */}
+              <form
+                onSubmit={handleLinkPassword}
+                className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-6 space-y-3"
+              >
+                <div className="flex items-center gap-2 font-display text-sm font-bold text-text-base">
+                  <KeyRound size={15} className="text-secondary" />
+                  Link Password Login
                 </div>
-              )}
-
-              {/* Regenerate Recovery Codes Form */}
-              <form onSubmit={handleRegenerateRecoveryCodes} className="pt-3 border-t border-black/10 dark:border-white/10 space-y-3">
-                <h3 className="font-mono text-[11px] uppercase tracking-wider text-text-base font-bold">
-                  Regenerate Recovery Codes
-                </h3>
-                <div className="flex flex-wrap gap-2.5">
+                <p className="text-xs text-text-muted">
+                  If you signed in with Google or Microsoft, optionally set a password to also sign in via Email + Password.
+                </p>
+                <div className="flex gap-2">
                   <input
-                    type="text"
-                    inputMode="numeric"
+                    type="password"
                     required
-                    value={regenCodeInput}
-                    onChange={(e) => setRegenCodeInput(e.target.value)}
-                    placeholder="Current 6-digit code"
-                    className="flex-1 min-w-[160px] px-3.5 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 font-mono text-xs text-text-base focus:border-primary focus:outline-none"
+                    minLength={6}
+                    value={linkPasswordInput}
+                    onChange={(e) => setLinkPasswordInput(e.target.value)}
+                    placeholder="New password (min 6 chars)"
+                    className="flex-1 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
                   />
                   <button
                     type="submit"
-                    disabled={regenLoading}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-primary/35 bg-primary/10 text-primary font-bold text-xs uppercase tracking-wider hover:bg-primary/20 disabled:opacity-50 cursor-pointer"
+                    disabled={linkingPassword}
+                    className="px-4 py-2 rounded-xl bg-secondary text-white font-bold text-xs uppercase cursor-pointer disabled:opacity-50"
                   >
-                    {regenLoading && <Loader2 size={13} className="animate-spin" />}
-                    <span>Generate New Codes</span>
+                    {linkingPassword ? 'Saving…' : 'Link'}
                   </button>
                 </div>
               </form>
 
-              {/* Re-Pair Authenticator App */}
-              <div className="pt-3 border-t border-black/10 dark:border-white/10 space-y-3">
-                <h3 className="font-mono text-[11px] uppercase tracking-wider text-text-base font-bold">
-                  Re-pair Google / Microsoft Authenticator
-                </h3>
-                {!reEnrollData ? (
-                  <form onSubmit={handleStartReEnrollTotp} className="grid sm:grid-cols-3 gap-2.5">
-                    <input
-                      type="password"
-                      required
-                      value={reEnrollPassword}
-                      onChange={(e) => setReEnrollPassword(e.target.value)}
-                      placeholder="Current password"
-                      className="px-3.5 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base focus:border-primary focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      value={reEnrollCurrentCode}
-                      onChange={(e) => setReEnrollCurrentCode(e.target.value)}
-                      placeholder="Current 6-digit code"
-                      className="px-3.5 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 font-mono text-xs text-text-base focus:border-primary focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      disabled={reEnrollBusy}
-                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl border border-secondary/35 bg-secondary/10 text-secondary font-bold text-xs uppercase tracking-wider hover:bg-secondary/20 disabled:opacity-50 cursor-pointer"
-                    >
-                      {reEnrollBusy && <Loader2 size={13} className="animate-spin" />}
-                      <span>New QR Code</span>
-                    </button>
-                  </form>
-                ) : (
-                  <form onSubmit={handleConfirmReEnrollTotp} className="space-y-4">
-                    <div className="flex flex-col sm:flex-row items-center gap-4 p-4 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10">
-                      <div className="p-2.5 rounded-xl bg-white shrink-0">
-                        <QRCode value={reEnrollData.otpauthUri} size={132} level="M" />
-                      </div>
-                      <div className="space-y-2 text-xs text-text-muted">
-                        <p>
-                          Scan with your new <strong>Google Authenticator</strong> or <strong>Microsoft Authenticator</strong> app.
-                        </p>
-                        <div className="font-mono text-text-base break-all select-all">
-                          {reEnrollData.totpSecretFormatted}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-2.5">
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        required
-                        value={reEnrollNewCode}
-                        onChange={(e) => setReEnrollNewCode(e.target.value)}
-                        placeholder="New 6-digit code"
-                        className="flex-1 min-w-[160px] px-3.5 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 font-mono text-xs text-text-base focus:border-primary focus:outline-none"
+              {/* Mandatory Authenticator App */}
+              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 font-display text-sm font-bold text-text-base">
+                    <Smartphone size={15} className="text-primary" />
+                    Authenticator App (Required for Admin)
+                  </div>
+                  <span
+                    className={`font-mono text-[10px] uppercase px-2 py-0.5 rounded-full border ${
+                      adminUser.totpEnabled
+                        ? 'border-primary/30 bg-primary/15 text-primary'
+                        : 'border-amber-500/35 bg-amber-500/15 text-amber-400'
+                    }`}
+                  >
+                    {adminUser.totpEnabled ? 'Required & Active' : 'Pending'}
+                  </span>
+                </div>
+
+                <p className="text-xs text-text-muted leading-relaxed">
+                  Your Google / Microsoft Authenticator setup is saved in Firebase Firestore and verified on every fresh admin sign-in.
+                </p>
+
+                {!totpEnrollSecret && !newRecoveryCodes && (
+                  <button
+                    type="button"
+                    onClick={handleStartEnableTotp}
+                    className="px-4 py-2 rounded-xl border border-primary/35 bg-primary/10 text-primary font-mono text-xs uppercase cursor-pointer"
+                  >
+                    {adminUser.totpEnabled
+                      ? 'Re-pair Authenticator App'
+                      : 'Set Up Google / Microsoft Authenticator'}
+                  </button>
+                )}
+
+                {totpEnrollSecret && (
+                  <form onSubmit={handleConfirmEnableTotp} className="space-y-4">
+                    <div className="bg-white p-4 rounded-xl inline-block">
+                      <QRCode
+                        value={buildOtpAuthUri(adminUser.email, totpEnrollSecret)}
+                        size={160}
                       />
+                    </div>
+                    <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-black/5 dark:bg-white/5 font-mono text-[11px]">
+                      <span className="break-all">{formatTotpSecretForDisplay(totpEnrollSecret)}</span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText(totpEnrollSecret, 'key')}
+                        className="text-primary shrink-0 cursor-pointer"
+                      >
+                        {copiedKey ? <Check size={14} /> : <Copy size={14} />}
+                      </button>
+                    </div>
+                    <input
+                      required
+                      value={totpEnrollCode}
+                      onChange={(e) => setTotpEnrollCode(e.target.value)}
+                      placeholder="Enter 6-digit code"
+                      className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 font-mono text-center text-sm"
+                    />
+                    <div className="flex gap-2">
                       <button
                         type="submit"
-                        disabled={reEnrollBusy}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                        disabled={totpEnrollBusy}
+                        className="px-4 py-2 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase cursor-pointer"
                       >
-                        {reEnrollBusy && <Loader2 size={13} className="animate-spin" />}
-                        <span>Confirm Re-pair</span>
+                        Confirm 2FA
                       </button>
                       <button
                         type="button"
-                        onClick={() => setReEnrollData(null)}
-                        className="px-3.5 py-2 rounded-xl border border-black/15 dark:border-white/15 text-xs font-mono text-text-muted hover:text-text-base cursor-pointer"
+                        onClick={() => setTotpEnrollSecret(null)}
+                        className="px-4 py-2 rounded-xl border border-black/15 dark:border-white/15 text-xs font-mono cursor-pointer"
                       >
                         Cancel
                       </button>
                     </div>
                   </form>
+                )}
+
+                {newRecoveryCodes && (
+                  <div className="space-y-3 p-4 rounded-xl bg-primary/5 border border-primary/25">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[10px] uppercase text-primary font-bold">
+                        Save These Recovery Codes
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText(newRecoveryCodes.join('\n'), 'codes')}
+                        className="inline-flex items-center gap-1 font-mono text-[10px] text-primary cursor-pointer"
+                      >
+                        {copiedCodes ? <Check size={12} /> : <Copy size={12} />} Copy
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 font-mono text-xs text-center">
+                      {newRecoveryCodes.map((c) => (
+                        <div key={c} className="p-1.5 rounded bg-card-base border border-primary/20 select-all">
+                          {c}
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setNewRecoveryCodes(null)}
+                      className="text-[11px] font-mono text-text-muted underline cursor-pointer"
+                    >
+                      Done saving
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Recent Verified Logins Audit Log */}
+              <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-6 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 font-display text-sm font-bold text-text-base">
+                    <ShieldCheck size={15} className="text-primary" />
+                    Recent Verified Logins
+                  </div>
+                  {firebaseUser && (
+                    <button
+                      type="button"
+                      onClick={() => void loadLoginLogs(firebaseUser.uid)}
+                      disabled={loadingLoginLogs}
+                      className="inline-flex items-center gap-1 font-mono text-[10px] uppercase text-text-muted hover:text-primary cursor-pointer"
+                    >
+                      <RefreshCw size={11} className={loadingLoginLogs ? 'animate-spin' : ''} />
+                      Refresh
+                    </button>
+                  )}
+                </div>
+                {loadingLoginLogs && loginLogs.length === 0 ? (
+                  <p className="text-xs text-text-muted">Loading login history…</p>
+                ) : loginLogs.length === 0 ? (
+                  <p className="text-xs text-text-muted">
+                    No verified login records yet. Fresh sign-ins will appear here automatically.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                    {loginLogs.map((log) => (
+                      <div
+                        key={log.id}
+                        className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-semibold text-text-base capitalize">
+                              {log.provider}
+                            </span>
+                            <span className="font-mono text-[10px] text-text-muted">
+                              {log.event.replace(/_/g, ' ')}
+                            </span>
+                            {log.authenticatorVerified && (
+                              <span className="font-mono text-[10px] text-primary bg-primary/10 border border-primary/25 px-1.5 py-0.5 rounded">
+                                Authenticator Verified
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[10px] text-text-muted mt-0.5 truncate">
+                            {formatPktDateTime(log.createdAt)} PKT
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             </div>
@@ -2244,186 +2598,196 @@ export default function AdminTrackerPage() {
         )}
       </div>
 
-      {/* Add / Edit Employee Modal */}
-      {(showAddModal || editingEmployee) && (
+      {/* CREATE ACCOUNT MODAL */}
+      {showCreateModal && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-card-base border border-primary/30 rounded-2xl overflow-hidden shadow-2xl">
-            <div className="px-6 py-4 border-b border-black/10 dark:border-white/10 flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-text-base">
-                {editingEmployee ? 'Edit Employee' : 'Add New Employee'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowAddModal(false);
-                  setEditingEmployee(null);
-                }}
-                className="text-text-muted hover:text-text-base cursor-pointer"
-              >
+          <form
+            onSubmit={handleCreateAccount}
+            className="w-full max-w-md bg-card-base border border-primary/30 rounded-2xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-bold text-text-base">Create Login Account</h3>
+              <button type="button" onClick={() => setShowCreateModal(false)} className="cursor-pointer">
                 <X size={18} />
               </button>
             </div>
-            <form
-              onSubmit={editingEmployee ? handleUpdateEmployee : handleCreateEmployee}
-              className="p-6 space-y-4"
+            <input
+              required
+              placeholder="Full Name"
+              value={createForm.name}
+              onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            />
+            <input
+              required
+              placeholder="Username (e.g. ali) or Email"
+              value={createForm.usernameOrEmail}
+              onChange={(e) => setCreateForm({ ...createForm, usernameOrEmail: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            />
+            <input
+              required
+              minLength={6}
+              type="password"
+              placeholder="Password (min 6 characters)"
+              value={createForm.password}
+              onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                required
+                placeholder="Department"
+                value={createForm.department}
+                onChange={(e) => setCreateForm({ ...createForm, department: e.target.value })}
+                className="px-3 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
+              />
+              <input
+                required
+                placeholder="Job Title"
+                value={createForm.jobTitle}
+                onChange={(e) => setCreateForm({ ...createForm, jobTitle: e.target.value })}
+                className="px-3 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
+              />
+            </div>
+            <select
+              value={createForm.role}
+              onChange={(e) =>
+                setCreateForm({ ...createForm, role: e.target.value as TrackerUserRole })
+              }
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
             >
-              <div className="space-y-1">
-                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  Full Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  minLength={2}
-                  value={empForm.name}
-                  onChange={(e) => setEmpForm({ ...empForm, name: e.target.value })}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  Work Email
-                </label>
-                <input
-                  type="email"
-                  required
-                  value={empForm.email}
-                  onChange={(e) => setEmpForm({ ...empForm, email: e.target.value })}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Department
-                  </label>
-                  <input
-                    type="text"
-                    value={empForm.department}
-                    onChange={(e) => setEmpForm({ ...empForm, department: e.target.value })}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Job Title
-                  </label>
-                  <input
-                    type="text"
-                    value={empForm.jobTitle}
-                    onChange={(e) => setEmpForm({ ...empForm, jobTitle: e.target.value })}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-                  />
-                </div>
-              </div>
-
-              {!editingEmployee && (
-                <div className="space-y-1">
-                  <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                    Initial Password
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={8}
-                    value={empForm.password}
-                    onChange={(e) => setEmpForm({ ...empForm, password: e.target.value })}
-                    placeholder="Minimum 8 characters"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-                  />
-                </div>
-              )}
-
-              <div className="flex justify-end gap-2.5 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowAddModal(false);
-                    setEditingEmployee(null);
-                  }}
-                  className="px-4 py-2 rounded-xl border border-black/15 dark:border-white/15 text-xs font-mono text-text-muted hover:text-text-base cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={empFormSubmitting}
-                  className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                >
-                  {empFormSubmitting && <Loader2 size={14} className="animate-spin" />}
-                  <span>{editingEmployee ? 'Save Changes' : 'Create Account'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
+              <option value="employee">Employee</option>
+              <option value="admin">Admin</option>
+            </select>
+            <button
+              type="submit"
+              disabled={empFormSubmitting}
+              className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {empFormSubmitting ? 'Creating in Firebase…' : 'Create Account'}
+            </button>
+          </form>
         </div>
       )}
 
-      {/* Reset Password Modal */}
-      {resetPasswordEmployee && (
+      {/* INVITE EMAIL MODAL */}
+      {showInviteModal && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-card-base border border-secondary/35 rounded-2xl overflow-hidden shadow-2xl">
-            <div className="px-6 py-4 border-b border-black/10 dark:border-white/10 flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-text-base">
-                Reset Password
-              </h3>
-              <button
-                type="button"
-                onClick={() => setResetPasswordEmployee(null)}
-                className="text-text-muted hover:text-text-base cursor-pointer"
-              >
+          <form
+            onSubmit={handleCreateInvite}
+            className="w-full max-w-md bg-card-base border border-secondary/35 rounded-2xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-bold text-text-base">Invite Google / MS Email</h3>
+              <button type="button" onClick={() => setShowInviteModal(false)} className="cursor-pointer">
                 <X size={18} />
               </button>
             </div>
-            <form onSubmit={handleResetPassword} className="p-6 space-y-4">
-              <p className="text-xs text-text-muted">
-                Set a new password for <strong className="text-text-base">{resetPasswordEmployee.name}</strong> ({resetPasswordEmployee.email}). Their current session will be signed out immediately.
-              </p>
-              <div className="space-y-1">
-                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  New Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newPasswordInput}
-                  onChange={(e) => setNewPasswordInput(e.target.value)}
-                  placeholder="Minimum 8 characters"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-secondary focus:outline-none text-sm text-text-base"
-                />
-              </div>
-              <div className="flex justify-end gap-2.5 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setResetPasswordEmployee(null)}
-                  className="px-4 py-2 rounded-xl border border-black/15 dark:border-white/15 text-xs font-mono text-text-muted hover:text-text-base cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={empFormSubmitting}
-                  className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-secondary text-white font-bold text-xs uppercase tracking-wider hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                >
-                  {empFormSubmitting && <Loader2 size={14} className="animate-spin" />}
-                  <span>Update Password</span>
-                </button>
-              </div>
-            </form>
-          </div>
+            <input
+              required
+              placeholder="Full Name"
+              value={inviteForm.name}
+              onChange={(e) => setInviteForm({ ...inviteForm, name: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            />
+            <input
+              required
+              type="email"
+              placeholder="Google or Microsoft email address"
+              value={inviteForm.email}
+              onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                required
+                placeholder="Department"
+                value={inviteForm.department}
+                onChange={(e) => setInviteForm({ ...inviteForm, department: e.target.value })}
+                className="px-3 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
+              />
+              <input
+                required
+                placeholder="Job Title"
+                value={inviteForm.jobTitle}
+                onChange={(e) => setInviteForm({ ...inviteForm, jobTitle: e.target.value })}
+                className="px-3 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
+              />
+            </div>
+            <select
+              value={inviteForm.role}
+              onChange={(e) =>
+                setInviteForm({ ...inviteForm, role: e.target.value as TrackerUserRole })
+              }
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            >
+              <option value="employee">Employee</option>
+              <option value="admin">Admin</option>
+            </select>
+            <button
+              type="submit"
+              disabled={empFormSubmitting}
+              className="w-full py-3 rounded-xl bg-secondary text-white font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {empFormSubmitting ? 'Saving Invite…' : 'Save Invite'}
+            </button>
+          </form>
         </div>
       )}
 
-      {/* Full-Size Private Screenshot Lightbox */}
+      {/* EDIT EMPLOYEE MODAL */}
+      {editingEmployee && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleUpdateEmployee}
+            className="w-full max-w-md bg-card-base border border-primary/30 rounded-2xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-lg font-bold text-text-base">Edit Employee</h3>
+              <button type="button" onClick={() => setEditingEmployee(null)} className="cursor-pointer">
+                <X size={18} />
+              </button>
+            </div>
+            <input
+              required
+              placeholder="Full Name"
+              value={editForm.name}
+              onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            />
+            <input
+              required
+              placeholder="Department"
+              value={editForm.department}
+              onChange={(e) => setEditForm({ ...editForm, department: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            />
+            <input
+              required
+              placeholder="Job Title"
+              value={editForm.jobTitle}
+              onChange={(e) => setEditForm({ ...editForm, jobTitle: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+            />
+            <button
+              type="submit"
+              disabled={empFormSubmitting}
+              className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {empFormSubmitting ? 'Saving…' : 'Save Changes'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* SCREENSHOT LIGHTBOX */}
       <ScreenshotLightbox
         screenshot={lightboxShot?.screenshot || null}
         blobUrl={lightboxShot?.blobUrl || null}
         employeeName={lightboxShot?.employeeName}
         onClose={() => setLightboxShot(null)}
-        onDelete={(id) => void handleDeleteScreenshot(id)}
+        onDelete={(shot) => void handleDeleteScreenshot(shot)}
       />
     </TrackerShell>
   );

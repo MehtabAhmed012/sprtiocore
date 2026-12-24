@@ -2,7 +2,8 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
-import { createTrackerRouter, startTrackerBackgroundJobs } from './server/tracker/routes.ts';
+import { createPrivateScreenshotRouter } from './server/tracker/privateScreenshots';
+import { registerSeoRoutes } from './server/seoRoutes';
 
 async function startServer() {
   const app = express();
@@ -14,14 +15,11 @@ async function startServer() {
     next();
   });
 
-  // Employee Work Tracker API (mounted before Vite middleware & SPA catch-all)
-  app.use(
-    '/api/tracker',
-    createTrackerRouter({
-      Router: () => express.Router(),
-      json: (options) => express.json(options),
-    }) as unknown as express.RequestHandler
-  );
+  // Public SEO routes (/sitemap.xml and /robots.txt)
+  registerSeoRoutes(app);
+
+  // Private local screenshot storage (private_data/screenshots, protected by Firebase ID token)
+  app.use('/api/tracker-screenshots', createPrivateScreenshotRouter());
 
   // Explicitly serve /OfficialPDF with open framing headers for pdf iframes
   app.get([
@@ -388,8 +386,6 @@ async function startServer() {
       }
     });
   }
-
-  startTrackerBackgroundJobs();
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] Routing online at port ${PORT}`);

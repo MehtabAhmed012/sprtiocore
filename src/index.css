@@ -43,8 +43,14 @@
     scroll-behavior: smooth;
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
   body {
-    @apply font-sans bg-bg-base text-text-base transition-colors duration-400;
+    @apply font-sans bg-bg-base text-text-base transition-colors duration-200;
   }
 }
 
@@ -98,12 +104,15 @@
   .cursor-dot {
     width: 6px;
     height: 6px;
-    @apply bg-primary fixed rounded-full pointer-events-none z-[9999];
+    will-change: transform;
+    @apply bg-primary fixed rounded-full pointer-events-none z-[9999] transition-opacity duration-150;
   }
 
   .cursor-ring {
     width: 30px;
     height: 30px;
-    @apply border border-primary fixed rounded-full pointer-events-none z-[9998] transition-all duration-150 ease-out;
+    will-change: transform;
+    transition: border-color 150ms ease-out, opacity 150ms ease-out;
+    @apply border border-primary fixed rounded-full pointer-events-none z-[9998];
   }
 }

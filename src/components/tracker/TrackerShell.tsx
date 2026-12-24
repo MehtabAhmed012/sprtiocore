@@ -20,6 +20,35 @@ interface TrackerShellProps {
   children: React.ReactNode;
 }
 
+const PKT_CLOCK_FORMATTER = new Intl.DateTimeFormat('en-PK', {
+  timeZone: PKT_TIMEZONE,
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: true,
+});
+
+function formatLivePktClock(serverOffsetMs: number): string {
+  return PKT_CLOCK_FORMATTER.format(new Date(Date.now() + serverOffsetMs));
+}
+
+function LivePktClock({ serverOffsetMs }: { serverOffsetMs: number }) {
+  const [pktClock, setPktClock] = useState<string>(() => formatLivePktClock(serverOffsetMs));
+
+  useEffect(() => {
+    setPktClock(formatLivePktClock(serverOffsetMs));
+    const id = window.setInterval(() => {
+      setPktClock(formatLivePktClock(serverOffsetMs));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [serverOffsetMs]);
+
+  return <span className="whitespace-nowrap tabular-nums">{pktClock} PKT</span>;
+}
+
 export default function TrackerShell({
   title,
   subtitle,
@@ -31,39 +60,18 @@ export default function TrackerShell({
   children,
 }: TrackerShellProps) {
   const { theme, toggleTheme } = useTheme();
-  const [pktClock, setPktClock] = useState<string>('');
-
-  useEffect(() => {
-    const updateClock = () => {
-      const serverNow = new Date(Date.now() + serverOffsetMs);
-      const formatted = new Intl.DateTimeFormat('en-PK', {
-        timeZone: PKT_TIMEZONE,
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: true,
-      }).format(serverNow);
-      setPktClock(formatted);
-    };
-    updateClock();
-    const id = window.setInterval(updateClock, 1000);
-    return () => window.clearInterval(id);
-  }, [serverOffsetMs]);
 
   return (
     <div className="min-h-screen bg-bg-base text-text-base flex flex-col relative overflow-x-hidden transition-colors">
       <div className="fixed inset-0 topo-bg opacity-15 pointer-events-none" />
 
       {/* Top Bar */}
-      <header className="sticky top-0 z-40 border-b border-primary/20 bg-bg-base/85 backdrop-blur-md">
+      <header className="sticky top-0 z-40 border-b border-primary/20 bg-bg-base/90 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <Link to="/" className="flex items-center gap-2.5 group shrink-0" title="SpatioCore Tech Home">
               <div className="w-9 h-9 rounded-lg border border-primary/30 bg-card-base overflow-hidden p-1 group-hover:border-primary transition-colors">
-                <img src="/images/logo.png" alt="SpatioCore Tech" className="w-full h-full object-contain" />
+                <img src="/images/logo.png" alt="SpatioCore Tech" decoding="async" className="w-full h-full object-contain" />
               </div>
               <span className="font-display text-base sm:text-lg font-black tracking-[2px] uppercase leading-none hidden sm:inline">
                 SPATIO<span className="text-primary">CORE</span>
@@ -79,7 +87,7 @@ export default function TrackerShell({
             {/* Live Pakistan Server Time */}
             <div className="hidden sm:flex items-center gap-1.5 font-mono text-[11px] text-text-muted border border-black/10 dark:border-white/10 bg-black/5 dark:bg-white/5 px-2.5 py-1.5 rounded-lg">
               <Clock size={13} className="text-primary shrink-0" />
-              <span className="whitespace-nowrap">{pktClock} PKT</span>
+              <LivePktClock serverOffsetMs={serverOffsetMs} />
             </div>
 
             {rightSlot}

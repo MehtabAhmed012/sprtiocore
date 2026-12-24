@@ -2,77 +2,306 @@
   "entities": {
     "Inquiry": {
       "title": "Inquiry",
-      "description": "Records from the contact form",
+      "description": "Contact form submissions from website visitors",
       "type": "object",
       "properties": {
-        "fullName": { "type": "string" },
-        "email": { "type": "string", "format": "email" },
-        "service": { "type": "string" },
-        "message": { "type": "string" },
+        "name": { "type": "string", "maxLength": 120 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "organization": { "type": "string", "maxLength": 120 },
+        "service": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 5000 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["fullName", "email", "service", "message", "createdAt"]
+      "required": ["email", "message"]
     },
     "QuoteRequest": {
       "title": "Quote Request",
-      "description": "Requests for service quotes",
+      "description": "Service quote requests from website visitors",
       "type": "object",
       "properties": {
-        "fullName": { "type": "string" },
-        "email": { "type": "string", "format": "email" },
-        "projectType": { "type": "string" },
-        "details": { "type": "string" },
+        "name": { "type": "string", "maxLength": 120 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "organization": { "type": "string", "maxLength": 120 },
+        "service": { "type": "string", "maxLength": 120 },
+        "projectType": { "type": "string", "maxLength": 120 },
+        "budget": { "type": "string", "maxLength": 80 },
+        "timeline": { "type": "string", "maxLength": 80 },
+        "details": { "type": "string", "maxLength": 5000 },
+        "message": { "type": "string", "maxLength": 5000 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["fullName", "email", "projectType", "details", "createdAt"]
+      "required": ["email"]
     },
     "Subscription": {
       "title": "Subscription",
-      "description": "Newsletter subscription email",
+      "description": "Newsletter subscription emails",
       "type": "object",
       "properties": {
-        "email": { "type": "string", "format": "email" },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["email", "createdAt"]
+      "required": ["email"]
     },
     "BlogPost": {
       "title": "Blog Post",
-      "description": "Article published on the platform",
+      "description": "Public blog articles managed by editors and admins",
       "type": "object",
       "properties": {
-        "title": { "type": "string" },
-        "slug": { "type": "string" },
-        "excerpt": { "type": "string" },
-        "content": { "type": "string" },
-        "category": { "type": "string" },
-        "image": { "type": "string" },
-        "author": { "type": "string" },
-        "date": { "type": "string" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "slug": { "type": "string", "maxLength": 200 },
+        "excerpt": { "type": "string", "maxLength": 1000 },
+        "content": { "type": "string", "maxLength": 200000 },
+        "category": { "type": "string", "maxLength": 80 },
+        "image": { "type": "string", "maxLength": 1000 },
+        "author": { "type": "string", "maxLength": 120 },
+        "date": { "type": "string", "maxLength": 60 },
         "isOfficial": { "type": "boolean" },
         "status": { "type": "string", "enum": ["draft", "published"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["title", "excerpt", "content", "category", "status", "createdAt"]
+      "required": ["title", "excerpt", "content", "category", "status"]
     },
     "UserRole": {
       "title": "User Role",
-      "description": "Permissions for a user",
+      "description": "CMS role assignments",
       "type": "object",
       "properties": {
         "role": { "type": "string", "enum": ["admin", "editor"] }
       },
       "required": ["role"]
+    },
+    "TrackerUser": {
+      "title": "Tracker User",
+      "description": "Employee and admin work tracker profile stored in Firestore with rolling 7-day login expiry",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "department": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "jobTitle": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "employee"] },
+        "active": { "type": "boolean" },
+        "totpEnabled": { "type": "boolean" },
+        "recoveryCodesRemaining": { "type": "number" },
+        "consentAccepted": { "type": "boolean" },
+        "consentAcceptedAt": { "type": "string", "maxLength": 40 },
+        "consentVersion": { "type": "string", "maxLength": 40 },
+        "lastLoginAt": { "type": "string", "maxLength": 40 },
+        "lastActiveAt": { "type": "string", "maxLength": 40 },
+        "lastAuthProvider": { "type": "string", "enum": ["google", "microsoft", "password"] },
+        "authenticatorVerifiedAt": { "type": "string", "maxLength": 40 },
+        "sessionExpiresAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "email",
+        "name",
+        "department",
+        "jobTitle",
+        "role",
+        "active",
+        "totpEnabled",
+        "consentAccepted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackerSecurity": {
+      "title": "Tracker Security",
+      "description": "Owner-only 2FA TOTP secret, setup/verification timestamps, and hashed recovery codes",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "totpEnabled": { "type": "boolean" },
+        "totpSecret": { "type": "string", "minLength": 16, "maxLength": 64, "pattern": "^[A-Z2-7]+$" },
+        "totpLastUsedStep": { "type": "number" },
+        "recoveryCodeHashes": { "type": "array" },
+        "setupAt": { "type": "string", "maxLength": 40 },
+        "lastVerifiedAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "totpEnabled", "totpSecret", "recoveryCodeHashes", "updatedAt"]
+    },
+    "TrackerLoginLog": {
+      "title": "Tracker Login Log",
+      "description": "Append-only audit record of verified user logins and authenticator setups",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "provider": { "type": "string", "enum": ["google", "microsoft", "password"] },
+        "event": { "type": "string", "enum": ["login_verified", "authenticator_setup", "recovery_code_login", "session_resumed"] },
+        "authenticatorVerified": { "type": "boolean" },
+        "sessionExpiresAt": { "type": "string", "maxLength": 40 },
+        "userAgent": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "email", "provider", "event", "authenticatorVerified", "sessionExpiresAt", "createdAt"]
+    },
+    "TrackerInvite": {
+      "title": "Tracker Invite",
+      "description": "Pre-authorized Google or Microsoft email invite for tracker access",
+      "type": "object",
+      "properties": {
+        "emailHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "department": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "jobTitle": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "employee"] },
+        "active": { "type": "boolean" },
+        "invitedBy": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "claimedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["emailHash", "email", "name", "department", "jobTitle", "role", "active", "invitedBy", "createdAt", "updatedAt"]
+    },
+    "TrackerSession": {
+      "title": "Tracker Session",
+      "description": "Employee work shift session",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "employeeId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "employeeName": { "type": "string", "maxLength": 80 },
+        "employeeEmail": { "type": "string", "maxLength": 160 },
+        "department": { "type": "string", "maxLength": 80 },
+        "datePkt": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "status": { "type": "string", "enum": ["working", "on_break", "stopped"] },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "stoppedAt": { "type": "string", "maxLength": 40 },
+        "lastHeartbeatAt": { "type": "string", "maxLength": 40 },
+        "currentSegmentStartAt": { "type": "string", "maxLength": 40 },
+        "totalWorkSeconds": { "type": "number" },
+        "totalBreakSeconds": { "type": "number" },
+        "stopReason": { "type": "string", "enum": ["manual", "timeout", "admin_deactivated", "admin_reset"] },
+        "sharingActive": { "type": "boolean" },
+        "sharingGapStartedAt": { "type": "string", "maxLength": 40 },
+        "sharingGapCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "employeeId",
+        "datePkt",
+        "status",
+        "startedAt",
+        "lastHeartbeatAt",
+        "totalWorkSeconds",
+        "totalBreakSeconds",
+        "sharingActive",
+        "sharingGapCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackerEvent": {
+      "title": "Tracker Event",
+      "description": "Timestamped work activity event",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "sessionId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "employeeId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "datePkt": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "type": {
+          "type": "string",
+          "enum": [
+            "start_work",
+            "break_start",
+            "resume_work",
+            "stop_work",
+            "auto_stop_timeout",
+            "sharing_gap_start",
+            "sharing_gap_end",
+            "consent_accepted",
+            "browser_disconnect"
+          ]
+        },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 300 },
+        "screenshotId": { "type": "string", "maxLength": 128 },
+        "gapSeconds": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "sessionId", "employeeId", "datePkt", "type", "timestamp", "note", "createdAt"]
+    },
+    "TrackerScreenshot": {
+      "title": "Tracker Screenshot",
+      "description": "Metadata for captured work screenshots stored in local private_data/screenshots (protected by Firebase ID token)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "employeeId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "sessionId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "eventId": { "type": "string", "maxLength": 128 },
+        "eventType": { "type": "string", "enum": ["start_work", "break_start", "resume_work", "stop_work"] },
+        "datePkt": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "capturedAt": { "type": "string", "maxLength": 40 },
+        "storageBackend": { "type": "string", "enum": ["firebase_storage", "server_private", "none"] },
+        "storagePath": { "type": "string", "maxLength": 256 },
+        "downloadUrl": { "type": "string", "maxLength": 1024 },
+        "mimeType": { "type": "string", "enum": ["image/webp", "image/jpeg"] },
+        "sizeBytes": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "deleted": { "type": "boolean" },
+        "deletedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "employeeId",
+        "sessionId",
+        "eventType",
+        "datePkt",
+        "capturedAt",
+        "storageBackend",
+        "storagePath",
+        "mimeType",
+        "sizeBytes",
+        "width",
+        "height",
+        "expiresAt",
+        "deleted",
+        "createdAt"
+      ]
+    },
+    "TrackerConfig": {
+      "title": "Tracker Config",
+      "description": "Global retention and inactivity policy settings",
+      "type": "object",
+      "properties": {
+        "screenshotRetentionDays": { "type": "number" },
+        "inactivityTimeoutMinutes": { "type": "number" },
+        "consentVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "lastCleanupAt": { "type": "string", "maxLength": 40 },
+        "lastCleanupDeletedCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["screenshotRetentionDays", "inactivityTimeoutMinutes", "consentVersion", "updatedAt"]
     }
   },
   "firestore": {
     "/inquiries/{inquiryId}": {
       "schema": "Inquiry",
-      "description": "General inquiries from users"
+      "description": "Website contact inquiries"
     },
     "/quotes/{quoteId}": {
       "schema": "QuoteRequest",
-      "description": "Specific project quote requests"
+      "description": "Website quote requests"
     },
     "/subscriptions/{subId}": {
       "schema": "Subscription",
@@ -84,7 +313,39 @@
     },
     "/roles/{userId}": {
       "schema": "UserRole",
-      "description": "User permission mapping"
+      "description": "CMS role assignments"
+    },
+    "/tracker_users/{userId}": {
+      "schema": "TrackerUser",
+      "description": "Admin and employee work tracker accounts with rolling 7-day login expiry"
+    },
+    "/tracker_users/{userId}/private/security": {
+      "schema": "TrackerSecurity",
+      "description": "Strictly owner-only 2FA TOTP secrets, setup/verification timestamps, and recovery code hashes"
+    },
+    "/tracker_users/{userId}/login_logs/{logId}": {
+      "schema": "TrackerLoginLog",
+      "description": "Append-only audit history of verified logins and authenticator setups"
+    },
+    "/tracker_invites/{emailHash}": {
+      "schema": "TrackerInvite",
+      "description": "Pre-authorized Google/Microsoft email invites keyed by SHA-256 lowercase email hash"
+    },
+    "/tracker_sessions/{sessionId}": {
+      "schema": "TrackerSession",
+      "description": "Employee work shift sessions"
+    },
+    "/tracker_events/{eventId}": {
+      "schema": "TrackerEvent",
+      "description": "Work tracker activity events"
+    },
+    "/tracker_screenshots/{screenshotId}": {
+      "schema": "TrackerScreenshot",
+      "description": "Screenshot metadata (image files stored securely in local private_data/screenshots)"
+    },
+    "/tracker_config/{configId}": {
+      "schema": "TrackerConfig",
+      "description": "Global work tracker configuration document (id: main)"
     }
   }
 }

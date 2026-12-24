@@ -65,9 +65,10 @@ export default function JobDetails() {
     window.scrollTo({ top: 0 });
 
     const handleScroll = () => {
-      setShowFloatingApply(window.scrollY > 40000);
+      const next = window.scrollY > 40000;
+      setShowFloatingApply((prev) => (prev !== next ? next : prev));
     };
-    window.addEventListener('scroll', handleScroll);
+    window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
   }, [jobId]);
 

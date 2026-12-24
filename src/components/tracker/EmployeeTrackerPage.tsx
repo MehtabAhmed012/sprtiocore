@@ -4,6 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Play,
   Coffee,
@@ -15,7 +16,7 @@ import {
   ShieldCheck,
   Loader2,
   Lock,
-  Mail,
+  User as UserIcon,
   Clock,
   Camera,
   CloudUpload,
@@ -25,10 +26,38 @@ import {
   History,
   WifiOff,
   ExternalLink,
+  LogOut,
+  ShieldAlert,
 } from 'lucide-react';
 import TrackerShell from './TrackerShell';
 import ConsentModal from './ConsentModal';
-import { TRACKER_API_BASE, trackerFetch, TrackerApiError } from '../../lib/trackerApi';
+import {
+  auth,
+  detectAuthProvider,
+  formatFriendlyAuthError,
+  loginWithGoogle,
+  loginWithMicrosoft,
+  loginWithUsernameOrEmail,
+  logout,
+  onAuthStateChanged,
+  type User,
+} from '../../lib/firebase';
+import {
+  acceptEmployeeConsent,
+  buildEmployeeDashboard,
+  clearPrivateScreenshotCache,
+  createOrClaimTrackerUserProfile,
+  fetchCurrentTrackerProfile,
+  recordEmployeeHeartbeat,
+  recordLoginEvent,
+  recordSharingGapEvent,
+  resumeWorkShift,
+  startBreakShift,
+  startWorkShift,
+  stopWorkShift,
+  touchActiveSession,
+  uploadScreenshotRecord,
+} from '../../lib/trackerFirestore';
 import {
   captureAndCompressScreenshot,
   detectTrackerBrowserSupport,
@@ -42,15 +71,17 @@ import {
   formatClockTimer,
   formatHumanDuration,
   formatPktDateLabel,
+  formatPktDateTime,
   formatPktTimeOnly,
   getEventLabel,
 } from '../../lib/trackerTime';
 import type {
-  ActivityEventDTO,
   EmployeeDashboardDTO,
   EmployeeStatus,
   PendingScreenshotUpload,
   ScreenshotEventType,
+  TrackerInviteDTO,
+  TrackerUserDTO,
 } from '../../types/tracker';
 
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 20000, 30000];
@@ -85,18 +116,36 @@ const STATUS_META: Record<
   },
 };
 
+type AuthGate =
+  | 'initializing'
+  | 'signed_out'
+  | 'authorized'
+  | 'needs_profile_setup'
+  | 'not_invited'
+  | 'deactivated'
+  | 'wrong_role';
+
 export default function EmployeeTrackerPage() {
   const browserSupport = useMemo(() => detectTrackerBrowserSupport(), []);
 
-  // Auth token strictly kept in React memory (never localStorage/sessionStorage)
-  const [token, setToken] = useState<string | null>(null);
+  const [authGate, setAuthGate] = useState<AuthGate>('initializing');
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [employee, setEmployee] = useState<TrackerUserDTO | null>(null);
   const [dashboard, setDashboard] = useState<EmployeeDashboardDTO | null>(null);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
 
+  // Profile setup for invited employees signing in for first time
+  const [pendingInvite, setPendingInvite] = useState<TrackerInviteDTO | null>(null);
+  const [setupName, setSetupName] = useState('');
+  const [setupDept, setSetupDept] = useState('Operations');
+  const [setupTitle, setSetupTitle] = useState('Team Member');
+  const [setupSubmitting, setSetupSubmitting] = useState(false);
+
   // Login form state
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState<'google' | 'microsoft' | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // UI & Action state
@@ -125,16 +174,18 @@ export default function EmployeeTrackerPage() {
   const retryTimerRef = useRef<number | null>(null);
   const [uploadedCount, setUploadedCount] = useState(0);
 
-  // Active MediaStream ref & token ref for cleanup / pagehide
+  // Refs
   const streamRef = useRef<MediaStream | null>(null);
-  const tokenRef = useRef<string | null>(null);
+  const employeeRef = useRef<TrackerUserDTO | null>(null);
   const dashboardRef = useRef<EmployeeDashboardDTO | null>(null);
   const manualStopRef = useRef(false);
   const gapLoggedForMissingStreamRef = useRef<string | null>(null);
+  const isFreshLoginRef = useRef(false);
+  const lastActivityUiUpdateRef = useRef(0);
 
   useEffect(() => {
-    tokenRef.current = token;
-  }, [token]);
+    employeeRef.current = employee;
+  }, [employee]);
 
   useEffect(() => {
     dashboardRef.current = dashboard;
@@ -151,6 +202,7 @@ export default function EmployeeTrackerPage() {
       setServerOffsetMs(parsedServer - nowClient);
     }
     snapshotClientMsRef.current = nowClient;
+    setEmployee(next.employee);
     setDashboard(next);
   }, []);
 
@@ -168,24 +220,150 @@ export default function EmployeeTrackerPage() {
     }
   }, []);
 
+  const resetToSignedOut = useCallback(
+    (errorMsg?: string | null) => {
+      clearStream(true);
+      clearPrivateScreenshotCache();
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      setUploadQueue([]);
+      setSharingGapWarning(null);
+      setFeedbackError(null);
+      setFeedbackInfo(null);
+      setEmployee(null);
+      setDashboard(null);
+      setPendingInvite(null);
+      gapLoggedForMissingStreamRef.current = null;
+      setAuthGate('signed_out');
+      if (errorMsg !== undefined) {
+        setLoginError(errorMsg);
+      }
+    },
+    [clearStream]
+  );
+
+  // Firebase Auth listener with rolling 7-day session enforcement
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      setFirebaseUser(fbUser);
+      if (!fbUser) {
+        resetToSignedOut();
+        return;
+      }
+
+      const freshLogin = isFreshLoginRef.current;
+      isFreshLoginRef.current = false;
+
+      try {
+        const res = await fetchCurrentTrackerProfile(fbUser, { isFreshLogin: freshLogin });
+        if (res.status === 'session_expired') {
+          await logout();
+          resetToSignedOut(
+            'Your saved login expired after 7 days of inactivity. Please sign in again.'
+          );
+          return;
+        }
+        if (res.status === 'deactivated') {
+          setEmployee(res.user);
+          setAuthGate('deactivated');
+          return;
+        }
+        if (res.status === 'needs_profile_setup') {
+          if (res.suggestedRole === 'admin') {
+            setAuthGate('wrong_role');
+            return;
+          }
+          setPendingInvite(res.invite);
+          setSetupName(res.suggestedName);
+          setSetupDept(res.suggestedDepartment);
+          setSetupTitle(res.suggestedJobTitle);
+          setAuthGate('needs_profile_setup');
+          return;
+        }
+        if (res.status === 'not_invited') {
+          setAuthGate('not_invited');
+          return;
+        }
+        if (res.user.role !== 'employee') {
+          setEmployee(res.user);
+          setAuthGate('wrong_role');
+          return;
+        }
+
+        const dash = await buildEmployeeDashboard(res.user);
+        applyDashboard(dash);
+        if (freshLogin) {
+          void recordLoginEvent({
+            uid: fbUser.uid,
+            email: res.user.email,
+            provider: detectAuthProvider(fbUser),
+            event: 'login_verified',
+            authenticatorVerified: false,
+            sessionExpiresAt: res.user.sessionExpiresAt || '',
+          });
+        }
+        setAuthGate('authorized');
+        setLoginError(null);
+      } catch (err) {
+        setLoginError(formatFriendlyAuthError(err));
+        setAuthGate('signed_out');
+      }
+    });
+    return () => unsub();
+  }, [applyDashboard, resetToSignedOut]);
+
+  // Rolling 7-day active-time renewal (throttled so clicks/keystrokes stay butter-smooth)
+  useEffect(() => {
+    if (authGate !== 'authorized' || !firebaseUser?.uid) return;
+    const uid = firebaseUser.uid;
+    const handleActivity = () => {
+      const nextExpiryIso = touchActiveSession(uid);
+      const nowMs = Date.now();
+      if (nowMs - lastActivityUiUpdateRef.current < 60_000) return;
+      lastActivityUiUpdateRef.current = nowMs;
+      const nowIso = new Date(nowMs).toISOString();
+      setEmployee((prev) =>
+        prev && prev.sessionExpiresAt !== nextExpiryIso
+          ? { ...prev, sessionExpiresAt: nextExpiryIso, lastActiveAt: nowIso }
+          : prev
+      );
+      setDashboard((prev) =>
+        prev && prev.employee.sessionExpiresAt !== nextExpiryIso
+          ? {
+              ...prev,
+              employee: {
+                ...prev.employee,
+                sessionExpiresAt: nextExpiryIso,
+                lastActiveAt: nowIso,
+              },
+            }
+          : prev
+      );
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') handleActivity();
+    };
+    window.addEventListener('pointerdown', handleActivity, { passive: true });
+    window.addEventListener('keydown', handleActivity, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pointerdown', handleActivity);
+      window.removeEventListener('keydown', handleActivity);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [authGate, firebaseUser?.uid]);
+
   const reportSharingGap = useCallback(
     async (action: 'start' | 'end', reason: string) => {
-      const currentToken = tokenRef.current;
-      if (!currentToken) return;
+      const currentEmp = employeeRef.current;
+      if (!currentEmp) return;
       try {
-        const res = await trackerFetch<{ ok: boolean; dashboard: EmployeeDashboardDTO }>(
-          '/employee/sharing-gap',
-          {
-            method: 'POST',
-            token: currentToken,
-            body: JSON.stringify({ action, reason }),
-          }
-        );
-        if (res.dashboard) {
-          applyDashboard(res.dashboard);
-        }
+        const next = await recordSharingGapEvent(currentEmp, action, reason);
+        applyDashboard(next);
       } catch {
-        // Non-fatal: heartbeat/next action will sync status
+        // Non-fatal
       }
     },
     [applyDashboard]
@@ -206,14 +384,17 @@ export default function EmployeeTrackerPage() {
           setSharingGapWarning(
             'Screen sharing ended unexpectedly. Please re-share your entire screen immediately. This gap has been logged.'
           );
-          void reportSharingGap('start', 'Employee stopped or cancelled screen sharing during active shift.');
+          void reportSharingGap(
+            'start',
+            'Employee stopped or cancelled screen sharing during active shift.'
+          );
         }
       });
     },
     [reportSharingGap]
   );
 
-  // Stop sharing cleanly on unmount
+  // Cleanup on unmount
   useEffect(() => {
     return () => {
       clearStream(true);
@@ -245,7 +426,7 @@ export default function EmployeeTrackerPage() {
 
   // Detect active shift after login/refresh with no live MediaStream
   useEffect(() => {
-    if (!token || !dashboard?.activeSession) return;
+    if (authGate !== 'authorized' || !dashboard?.activeSession) return;
     const sessionId = dashboard.activeSession.id;
     const hasLiveTrack = Boolean(
       streamRef.current &&
@@ -261,48 +442,24 @@ export default function EmployeeTrackerPage() {
         void reportSharingGap('start', 'Screen sharing not active after page load/refresh.');
       }
     }
-  }, [token, dashboard?.activeSession?.id, dashboard?.currentStatus, reportSharingGap]);
+  }, [authGate, dashboard?.activeSession?.id, dashboard?.currentStatus, reportSharingGap]);
 
-  // Heartbeat every 30 seconds while authenticated
+  // Heartbeat every 30 seconds while active session exists
   useEffect(() => {
-    if (!token || !dashboard?.activeSession) return;
-    const expectedSessionId = dashboard.activeSession.id;
+    if (authGate !== 'authorized' || !dashboard?.activeSession) return;
 
     const sendHeartbeat = async () => {
-      const currentToken = tokenRef.current;
-      if (!currentToken) return;
+      const currentEmp = employeeRef.current;
+      if (!currentEmp) return;
       const liveTrack = Boolean(
         streamRef.current &&
           streamRef.current.getVideoTracks().some((t) => t.readyState === 'live')
       );
       try {
-        const res = await trackerFetch<{
-          ok: boolean;
-          autoStopped: boolean;
-          dashboard: EmployeeDashboardDTO;
-        }>('/employee/heartbeat', {
-          method: 'POST',
-          token: currentToken,
-          body: JSON.stringify({
-            sharingActive: liveTrack,
-            expectedSessionId,
-          }),
-        });
-        if (res.autoStopped) {
-          clearStream(true);
-          setSharingGapWarning(null);
-          setAutoStopNotice(
-            'Your previous work session was automatically stopped after inactivity or a lost connection to prevent extra hours.'
-          );
-        }
-        applyDashboard(res.dashboard);
-      } catch (err) {
-        if (err instanceof TrackerApiError && (err.status === 401 || err.status === 403)) {
-          clearStream(true);
-          setToken(null);
-          setDashboard(null);
-          setLoginError(err.message);
-        }
+        const next = await recordEmployeeHeartbeat(currentEmp, liveTrack);
+        applyDashboard(next);
+      } catch {
+        // Non-fatal
       }
     };
 
@@ -311,32 +468,7 @@ export default function EmployeeTrackerPage() {
     }, 30_000);
 
     return () => window.clearInterval(id);
-  }, [token, dashboard?.activeSession?.id, applyDashboard, clearStream]);
-
-  // Notify server cleanly on tab close / refresh using fetch keepalive (supports Bearer header)
-  useEffect(() => {
-    if (!token) return;
-    const handlePageHide = () => {
-      const currentToken = tokenRef.current;
-      const activeSession = dashboardRef.current?.activeSession;
-      if (!currentToken || !activeSession) return;
-      try {
-        void fetch(`${TRACKER_API_BASE}/employee/disconnect`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${currentToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ reason: 'pagehide' }),
-          keepalive: true,
-        });
-      } catch {
-        // Ignore browser unload abort errors
-      }
-    };
-    window.addEventListener('pagehide', handlePageHide);
-    return () => window.removeEventListener('pagehide', handlePageHide);
-  }, [token]);
+  }, [authGate, dashboard?.activeSession?.id, applyDashboard]);
 
   // Warn before closing tab while actively working or uploading screenshots
   useEffect(() => {
@@ -355,29 +487,21 @@ export default function EmployeeTrackerPage() {
 
   // Refresh dashboard helper
   const refreshDashboard = useCallback(async () => {
-    const currentToken = tokenRef.current;
-    if (!currentToken) return;
+    const currentEmp = employeeRef.current;
+    if (!currentEmp) return;
     try {
-      const next = await trackerFetch<EmployeeDashboardDTO>('/employee/me', {
-        method: 'GET',
-        token: currentToken,
-      });
+      const next = await buildEmployeeDashboard(currentEmp);
       applyDashboard(next);
     } catch (err) {
-      if (err instanceof TrackerApiError && (err.status === 401 || err.status === 403)) {
-        clearStream(true);
-        setToken(null);
-        setDashboard(null);
-        setLoginError(err.message);
-      }
+      setFeedbackError(err instanceof Error ? err.message : 'Unable to refresh status.');
     }
-  }, [applyDashboard, clearStream]);
+  }, [applyDashboard]);
 
   // Screenshot retry queue processor
   const processUploadQueue = useCallback(async () => {
     if (uploadWorkerRunningRef.current) return;
-    const currentToken = tokenRef.current;
-    if (!currentToken) return;
+    const currentEmp = employeeRef.current;
+    if (!currentEmp) return;
 
     uploadWorkerRunningRef.current = true;
     try {
@@ -392,17 +516,16 @@ export default function EmployeeTrackerPage() {
         );
 
         try {
-          await trackerFetch<{ screenshotId: string; duplicate?: boolean }>('/employee/screenshots', {
-            method: 'POST',
-            token: currentToken,
-            body: JSON.stringify({
-              sessionId: nextItem.sessionId,
-              eventId: nextItem.eventId,
-              eventType: nextItem.eventType,
-              imageBase64: nextItem.imageBase64,
-              width: nextItem.width,
-              height: nextItem.height,
-            }),
+          await uploadScreenshotRecord({
+            employee: currentEmp,
+            sessionId: nextItem.sessionId,
+            eventId: nextItem.eventId,
+            eventType: nextItem.eventType,
+            imageBase64: nextItem.imageBase64,
+            width: nextItem.width,
+            height: nextItem.height,
+            sizeBytes: nextItem.sizeBytes,
+            capturedAtClient: nextItem.capturedAtClient,
           });
 
           setUploadQueue((prev) => prev.filter((q) => q.id !== nextItem.id));
@@ -417,12 +540,6 @@ export default function EmployeeTrackerPage() {
             )
           );
 
-          // Auth failure stops retrying
-          if (err instanceof TrackerApiError && (err.status === 401 || err.status === 403)) {
-            break;
-          }
-
-          // Schedule exponential backoff retry
           const delay = RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)];
           if (retryTimerRef.current !== null) {
             window.clearTimeout(retryTimerRef.current);
@@ -441,10 +558,10 @@ export default function EmployeeTrackerPage() {
 
   // Retry failed uploads immediately when internet reconnects
   useEffect(() => {
-    if (isOnline && token && uploadQueue.some((q) => q.status === 'failed')) {
+    if (isOnline && authGate === 'authorized' && uploadQueue.some((q) => q.status === 'failed')) {
       void processUploadQueue();
     }
-  }, [isOnline, token, uploadQueue, processUploadQueue]);
+  }, [isOnline, authGate, uploadQueue, processUploadQueue]);
 
   const enqueueScreenshot = useCallback(
     (item: Omit<PendingScreenshotUpload, 'id' | 'attempts' | 'status' | 'lastError'>) => {
@@ -475,67 +592,86 @@ export default function EmployeeTrackerPage() {
     return captureAndCompressScreenshot(stream, 1280, 0.68);
   }, []);
 
-  // Handlers
-  const handleLogin = async (e: React.FormEvent) => {
+  // Auth Handlers
+  const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
     setAutoStopNotice(null);
-    setFeedbackError(null);
-    setFeedbackInfo(null);
     setLoginLoading(true);
+    isFreshLoginRef.current = true;
     try {
-      const res = await trackerFetch<{
-        token: string;
-        expiresAt: string;
-        dashboard: EmployeeDashboardDTO;
-      }>('/auth/employee/login', {
-        method: 'POST',
-        body: JSON.stringify({ email: email.trim(), password }),
-      });
-      setToken(res.token);
-      applyDashboard(res.dashboard);
+      await loginWithUsernameOrEmail(identifier, password);
       setPassword('');
     } catch (err) {
-      setLoginError(err instanceof Error ? err.message : 'Unable to sign in.');
+      isFreshLoginRef.current = false;
+      setLoginError(formatFriendlyAuthError(err));
     } finally {
       setLoginLoading(false);
     }
   };
 
-  const handleLogout = async () => {
-    const currentToken = tokenRef.current;
-    clearStream(true);
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    setUploadQueue([]);
-    setSharingGapWarning(null);
-    setFeedbackError(null);
-    setFeedbackInfo(null);
-    setToken(null);
-    setDashboard(null);
-    gapLoggedForMissingStreamRef.current = null;
-
-    if (currentToken) {
-      try {
-        await trackerFetch('/auth/logout', { method: 'POST', token: currentToken });
-      } catch {
-        // Ignore logout network error
-      }
+  const handleOAuthLogin = async (provider: 'google' | 'microsoft') => {
+    setLoginError(null);
+    setAutoStopNotice(null);
+    setOauthBusy(provider);
+    isFreshLoginRef.current = true;
+    try {
+      if (provider === 'google') await loginWithGoogle();
+      else await loginWithMicrosoft();
+    } catch (err) {
+      isFreshLoginRef.current = false;
+      setLoginError(formatFriendlyAuthError(err));
+    } finally {
+      setOauthBusy(null);
     }
   };
 
+  const handleCompleteProfileSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!firebaseUser) return;
+    setSetupSubmitting(true);
+    setLoginError(null);
+    try {
+      const profile = await createOrClaimTrackerUserProfile({
+        firebaseUser,
+        role: 'employee',
+        name: setupName,
+        department: setupDept,
+        jobTitle: setupTitle,
+        invite: pendingInvite,
+      });
+      const dash = await buildEmployeeDashboard(profile);
+      applyDashboard(dash);
+      void recordLoginEvent({
+        uid: firebaseUser.uid,
+        email: profile.email,
+        provider: detectAuthProvider(firebaseUser),
+        event: 'login_verified',
+        authenticatorVerified: false,
+        sessionExpiresAt: profile.sessionExpiresAt || '',
+      });
+      setPendingInvite(null);
+      setAuthGate('authorized');
+    } catch (err) {
+      setLoginError(formatFriendlyAuthError(err));
+    } finally {
+      setSetupSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    clearStream(true);
+    await logout();
+    resetToSignedOut(null);
+  };
+
+  // Work Shift Handlers
   const handleAcceptConsent = async () => {
-    if (!token) return;
+    if (!employee) return;
     setConsentSubmitting(true);
     setFeedbackError(null);
     try {
-      const next = await trackerFetch<EmployeeDashboardDTO>('/employee/consent', {
-        method: 'POST',
-        token,
-        body: JSON.stringify({ accepted: true }),
-      });
+      const next = await acceptEmployeeConsent(employee);
       applyDashboard(next);
       setFeedbackInfo('Consent recorded. You can now click Start Work to begin tracking.');
     } catch (err) {
@@ -562,7 +698,9 @@ export default function EmployeeTrackerPage() {
         await reportSharingGap('end', 'Employee re-shared their entire screen.');
         setFeedbackInfo('Entire screen sharing restored.');
       } else {
-        setFeedbackInfo('Entire screen sharing is active. Click Start Work to begin tracking and capture your initial screenshot.');
+        setFeedbackInfo(
+          'Entire screen sharing is active. Click Start Work to begin tracking and capture your initial screenshot.'
+        );
       }
     } catch (err) {
       if (err instanceof ScreenShareError) {
@@ -571,7 +709,9 @@ export default function EmployeeTrackerPage() {
         }
         setFeedbackError(err.message);
       } else {
-        setFeedbackError('Unable to start screen sharing. Please open this page in a standalone Chrome or Edge tab.');
+        setFeedbackError(
+          'Unable to start screen sharing. Please open this page in a standalone Chrome or Edge tab.'
+        );
       }
     } finally {
       setShareBusy(false);
@@ -585,7 +725,7 @@ export default function EmployeeTrackerPage() {
   };
 
   const handleStartWork = async () => {
-    if (!token) return;
+    if (!employee) return;
     setFeedbackError(null);
     setFeedbackInfo(null);
     setAutoStopNotice(null);
@@ -595,7 +735,6 @@ export default function EmployeeTrackerPage() {
     let acquiredStream: MediaStream | null = null;
     let reusedExisting = false;
     try {
-      // Reuse an already-live entire-screen share if the employee clicked "Share Entire Screen" first
       const existing = streamRef.current;
       const existingLive = Boolean(
         existing && existing.getVideoTracks().some((t) => t.readyState === 'live')
@@ -618,15 +757,7 @@ export default function EmployeeTrackerPage() {
         acquiredStream = share.stream;
       }
 
-      const res = await trackerFetch<{
-        event: ActivityEventDTO;
-        session: { id: string };
-        dashboard: EmployeeDashboardDTO;
-      }>('/employee/work/start', {
-        method: 'POST',
-        token,
-        body: JSON.stringify({ displaySurface: 'monitor' }),
-      });
+      const res = await startWorkShift(employee, true);
 
       streamRef.current = acquiredStream;
       setSharingLive(true);
@@ -636,7 +767,6 @@ export default function EmployeeTrackerPage() {
       }
       applyDashboard(res.dashboard);
 
-      // Capture screenshot automatically on Start Work (brief settle + retry once if frame is still warming up)
       const captureInitialScreenshot = async () => {
         await new Promise((resolve) => window.setTimeout(resolve, 250));
         try {
@@ -660,7 +790,7 @@ export default function EmployeeTrackerPage() {
           capturedAtClient: new Date().toISOString(),
         });
         setFeedbackInfo(
-          `Work started — screenshot captured automatically (${shot.width}×${shot.height}, ${formatBytes(shot.sizeBytes)}) and uploading privately.`
+          `Work started — screenshot captured automatically (${shot.width}×${shot.height}, ${formatBytes(shot.sizeBytes)}) and saved.`
         );
       } catch (capErr) {
         const detail = capErr instanceof Error ? capErr.message : 'Screen frame was unavailable.';
@@ -686,13 +816,12 @@ export default function EmployeeTrackerPage() {
   };
 
   const handleStartBreak = async () => {
-    if (!token) return;
+    if (!employee) return;
     setFeedbackError(null);
     setFeedbackInfo(null);
     setActionBusy(true);
 
     try {
-      // Capture screenshot at Break moment before entering break state
       let preShot: Awaited<ReturnType<typeof captureFromLiveStream>> = null;
       try {
         preShot = await captureFromLiveStream();
@@ -700,15 +829,7 @@ export default function EmployeeTrackerPage() {
         preShot = null;
       }
 
-      const res = await trackerFetch<{
-        event: ActivityEventDTO;
-        session: { id: string };
-        dashboard: EmployeeDashboardDTO;
-      }>('/employee/work/break', {
-        method: 'POST',
-        token,
-      });
-
+      const res = await startBreakShift(employee);
       applyDashboard(res.dashboard);
 
       if (preShot) {
@@ -733,7 +854,7 @@ export default function EmployeeTrackerPage() {
   };
 
   const handleResumeWork = async () => {
-    if (!token) return;
+    if (!employee) return;
     setFeedbackError(null);
     setFeedbackInfo(null);
     setActionBusy(true);
@@ -744,7 +865,6 @@ export default function EmployeeTrackerPage() {
           streamRef.current.getVideoTracks().some((t) => t.readyState === 'live')
       );
 
-      // Re-acquire entire screen if stream was stopped or page refreshed
       if (!hasLive) {
         const share = await requestEntireScreenShare();
         clearStream(true);
@@ -765,16 +885,7 @@ export default function EmployeeTrackerPage() {
         }
       }
 
-      const res = await trackerFetch<{
-        event: ActivityEventDTO;
-        session: { id: string };
-        dashboard: EmployeeDashboardDTO;
-      }>('/employee/work/resume', {
-        method: 'POST',
-        token,
-        body: JSON.stringify({ sharingActive: hasLive }),
-      });
-
+      const res = await resumeWorkShift(employee, hasLive);
       applyDashboard(res.dashboard);
 
       if (resumeShot) {
@@ -794,7 +905,7 @@ export default function EmployeeTrackerPage() {
         await reportSharingGap('end', 'Screen sharing restored on resume.');
       }
 
-      setFeedbackInfo('Work resumed and screenshot queued for private upload.');
+      setFeedbackInfo('Work resumed and screenshot queued.');
     } catch (err) {
       if (err instanceof ScreenShareError) {
         setFeedbackError(err.message);
@@ -807,13 +918,12 @@ export default function EmployeeTrackerPage() {
   };
 
   const handleStopWork = async () => {
-    if (!token) return;
+    if (!employee) return;
     setFeedbackError(null);
     setFeedbackInfo(null);
     setActionBusy(true);
 
     try {
-      // Capture final screenshot before ending screen share
       let stopShot: Awaited<ReturnType<typeof captureFromLiveStream>> = null;
       try {
         stopShot = await captureFromLiveStream();
@@ -821,16 +931,8 @@ export default function EmployeeTrackerPage() {
         stopShot = null;
       }
 
-      const res = await trackerFetch<{
-        event: ActivityEventDTO;
-        session: { id: string };
-        dashboard: EmployeeDashboardDTO;
-      }>('/employee/work/stop', {
-        method: 'POST',
-        token,
-      });
+      const res = await stopWorkShift(employee);
 
-      // Immediately stop screen sharing completely after Stop Work
       clearStream(true);
       setSharingGapWarning(null);
       gapLoggedForMissingStreamRef.current = null;
@@ -857,7 +959,6 @@ export default function EmployeeTrackerPage() {
     }
   };
 
-  // Compute smooth live elapsed totals using server snapshot + elapsed client seconds
   const liveTotals = useMemo(() => {
     if (!dashboard) {
       return { workToday: 0, breakToday: 0, sessionTimer: 0 };
@@ -912,12 +1013,137 @@ export default function EmployeeTrackerPage() {
     );
   }
 
-  // Login screen
-  if (!token || !dashboard) {
+  if (authGate === 'initializing') {
     return (
       <TrackerShell
         title="Employee Work Tracker"
-        subtitle="Sign in with your SpatioCore Tech employee account to track attendance and work hours."
+        subtitle="Checking your saved login session…"
+        badgeText="Employee Portal"
+      >
+        <div className="flex items-center justify-center py-24 text-primary">
+          <Loader2 size={28} className="animate-spin" />
+        </div>
+      </TrackerShell>
+    );
+  }
+
+  if (authGate === 'needs_profile_setup' && firebaseUser) {
+    return (
+      <TrackerShell
+        title="Complete Your Profile"
+        subtitle="Welcome to SpatioCore Tech Work Tracker."
+        badgeText="First Sign In"
+      >
+        <div className="max-w-md mx-auto mt-10 bg-card-base border border-primary/30 rounded-2xl overflow-hidden shadow-2xl">
+          <div className="h-1 w-full bg-gradient-to-r from-primary via-secondary to-accent" />
+          <form onSubmit={handleCompleteProfileSetup} className="p-6 sm:p-8 space-y-4">
+            <h2 className="font-display text-xl font-bold text-text-base">Finish Account Setup</h2>
+            <p className="text-xs text-text-muted">
+              Signed in as <strong className="text-text-base">{firebaseUser.email}</strong>.
+            </p>
+            {loginError && (
+              <div className="p-3 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs">
+                {loginError}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Full Name
+              </label>
+              <input
+                required
+                value={setupName}
+                onChange={(e) => setSetupName(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Department
+              </label>
+              <input
+                required
+                value={setupDept}
+                onChange={(e) => setSetupDept(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Job Title
+              </label>
+              <input
+                required
+                value={setupTitle}
+                onChange={(e) => setSetupTitle(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={setupSubmitting}
+              className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+            >
+              {setupSubmitting ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
+              <span>Save &amp; Continue</span>
+            </button>
+          </form>
+        </div>
+      </TrackerShell>
+    );
+  }
+
+  if (authGate === 'not_invited' || authGate === 'deactivated' || authGate === 'wrong_role') {
+    return (
+      <TrackerShell
+        title="Employee Work Tracker"
+        subtitle="Account access notice."
+        badgeText="Access Check"
+      >
+        <div className="max-w-md mx-auto mt-10 bg-card-base border border-amber-500/35 rounded-2xl p-8 text-center space-y-4 shadow-xl">
+          <ShieldAlert size={36} className="text-amber-400 mx-auto" />
+          <h2 className="font-display text-lg font-bold text-text-base">
+            {authGate === 'wrong_role'
+              ? 'This is an Admin Account'
+              : authGate === 'deactivated'
+              ? 'Account Deactivated'
+              : 'Account Not Authorized Yet'}
+          </h2>
+          <p className="text-xs text-text-muted leading-relaxed">
+            {authGate === 'wrong_role'
+              ? 'You are signed in as an administrator. Open the Admin Console to manage employees and view attendance.'
+              : authGate === 'deactivated'
+              ? 'Your employee account has been paused by your administrator.'
+              : `No active employee profile or invite was found for ${firebaseUser?.email || 'this account'}. Ask your admin to create your account or invite your email.`}
+          </p>
+          <div className="flex items-center justify-center gap-3 pt-2">
+            {authGate === 'wrong_role' && (
+              <Link
+                to="/tracker-admin"
+                className="px-4 py-2 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-wider hover:opacity-90"
+              >
+                Open Admin Console
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-black/15 dark:border-white/15 text-xs font-mono text-text-base hover:border-primary/40 cursor-pointer"
+            >
+              <LogOut size={13} /> Sign Out
+            </button>
+          </div>
+        </div>
+      </TrackerShell>
+    );
+  }
+
+  // Login screen
+  if (authGate !== 'authorized' || !dashboard) {
+    return (
+      <TrackerShell
+        title="Employee Work Tracker"
+        subtitle="Sign in with your SpatioCore Tech account to track attendance and work hours."
         badgeText="Employee Portal"
         serverOffsetMs={serverOffsetMs}
       >
@@ -930,7 +1156,7 @@ export default function EmployeeTrackerPage() {
               </span>
               <h2 className="font-display text-xl font-bold text-text-base">Employee Sign In</h2>
               <p className="text-xs text-text-muted leading-relaxed">
-                Employee accounts are created by your administrator. If you need access or forgot your password, please contact HR / Admin.
+                Enter the username/email and password provided by your administrator. Your login stays saved for <strong>7 days</strong> and resets every time you open the tracker.
               </p>
             </div>
 
@@ -941,20 +1167,20 @@ export default function EmployeeTrackerPage() {
               </div>
             )}
 
-            <form onSubmit={handleLogin} className="space-y-4">
+            <form onSubmit={handlePasswordLogin} className="space-y-4">
               <div className="space-y-1.5">
                 <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  Work Email
+                  Username or Email
                 </label>
                 <div className="relative">
-                  <Mail size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" />
+                  <UserIcon size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" />
                   <input
-                    type="email"
+                    type="text"
                     required
-                    autoComplete="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="name@spatiocoretech.com"
+                    autoComplete="username"
+                    value={identifier}
+                    onChange={(e) => setIdentifier(e.target.value)}
+                    placeholder="e.g. ali or name@spatiocoretech.com"
                     className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
                   />
                 </div>
@@ -980,7 +1206,7 @@ export default function EmployeeTrackerPage() {
 
               <button
                 type="submit"
-                disabled={loginLoading}
+                disabled={loginLoading || oauthBusy !== null}
                 className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 transition-opacity flex items-center justify-center gap-2 cursor-pointer"
               >
                 {loginLoading ? (
@@ -997,9 +1223,38 @@ export default function EmployeeTrackerPage() {
               </button>
             </form>
 
+            <div className="relative flex items-center gap-3">
+              <div className="flex-1 h-px bg-black/10 dark:bg-white/10" />
+              <span className="font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Or invited email
+              </span>
+              <div className="flex-1 h-px bg-black/10 dark:bg-white/10" />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={loginLoading || oauthBusy !== null}
+                onClick={() => void handleOAuthLogin('google')}
+                className="py-2.5 px-3 rounded-xl border border-black/15 dark:border-white/15 hover:border-primary/50 bg-black/5 dark:bg-white/5 text-xs font-semibold text-text-base flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                {oauthBusy === 'google' ? <Loader2 size={14} className="animate-spin" /> : null}
+                <span>Google</span>
+              </button>
+              <button
+                type="button"
+                disabled={loginLoading || oauthBusy !== null}
+                onClick={() => void handleOAuthLogin('microsoft')}
+                className="py-2.5 px-3 rounded-xl border border-black/15 dark:border-white/15 hover:border-primary/50 bg-black/5 dark:bg-white/5 text-xs font-semibold text-text-base flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                {oauthBusy === 'microsoft' ? <Loader2 size={14} className="animate-spin" /> : null}
+                <span>Microsoft</span>
+              </button>
+            </div>
+
             <div className="pt-4 border-t border-black/10 dark:border-white/10 flex items-center justify-between text-[11px] font-mono text-text-muted">
               <span>{browserSupport.browserName}</span>
-              <span className="text-primary">Supported</span>
+              <span className="text-primary">7-Day Saved Login</span>
             </div>
           </div>
         </div>
@@ -1017,21 +1272,20 @@ export default function EmployeeTrackerPage() {
       subtitle={`${dashboard.employee.jobTitle} · ${dashboard.employee.department} · ${formatPktDateLabel(dashboard.todayPkt)}`}
       badgeText="Employee Tracker"
       serverOffsetMs={serverOffsetMs}
-      userLabel={dashboard.employee.email}
+      userLabel={dashboard.employee.username || dashboard.employee.email}
       onLogout={handleLogout}
       rightSlot={
         <button
           type="button"
           onClick={() => void refreshDashboard()}
           className="p-2 rounded-lg border border-black/10 dark:border-white/10 hover:border-primary/40 hover:bg-black/5 dark:hover:bg-white/5 transition-colors cursor-pointer"
-          title="Refresh server status"
-          aria-label="Refresh server status"
+          title="Refresh status"
+          aria-label="Refresh status"
         >
           <RefreshCw size={16} className="text-text-muted" />
         </button>
       }
     >
-      {/* First-Use Privacy & Screenshot Consent Modal */}
       {needsConsent && (
         <ConsentModal
           employeeName={dashboard.employee.name}
@@ -1044,17 +1298,15 @@ export default function EmployeeTrackerPage() {
       )}
 
       <div className="space-y-6 mt-4">
-        {/* Offline Warning */}
         {!isOnline && (
           <div className="p-4 rounded-xl border border-red-500/40 bg-red-500/10 text-red-400 flex items-center gap-3 text-sm">
             <WifiOff size={18} className="shrink-0" />
             <div>
-              <strong>Internet connection lost.</strong> Pending screenshots are queued in memory and will automatically retry once you reconnect. If disconnected past {dashboard.settings.inactivityTimeoutMinutes} minutes, your shift will auto-stop at your last heartbeat.
+              <strong>Internet connection lost.</strong> Pending screenshots are queued in memory and will automatically retry once you reconnect.
             </div>
           </div>
         )}
 
-        {/* Auto-Stop Notice */}
         {autoStopNotice && (
           <div className="p-4 rounded-xl border border-accent/40 bg-accent/10 text-accent flex items-start justify-between gap-3 text-sm">
             <div className="flex items-start gap-2.5">
@@ -1071,7 +1323,6 @@ export default function EmployeeTrackerPage() {
           </div>
         )}
 
-        {/* Screen Sharing Gap Warning Banner */}
         {sharingGapWarning && (
           <div className="p-4 sm:p-5 rounded-2xl border border-amber-500/50 bg-amber-500/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
@@ -1096,7 +1347,6 @@ export default function EmployeeTrackerPage() {
           </div>
         )}
 
-        {/* Embedded Preview Notice (if opened inside an iframe) */}
         {(isInIframe || iframeBlocked) && (
           <div className="p-4 rounded-xl border border-secondary/40 bg-secondary/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm">
             <div className="flex items-start gap-2.5 text-text-base">
@@ -1125,7 +1375,6 @@ export default function EmployeeTrackerPage() {
           </div>
         )}
 
-        {/* Error / Info Alerts */}
         {feedbackError && (
           <div className="p-3.5 rounded-xl border border-red-500/35 bg-red-500/10 text-red-400 text-xs sm:text-sm flex items-start gap-2.5">
             <AlertTriangle size={16} className="shrink-0 mt-0.5" />
@@ -1140,7 +1389,6 @@ export default function EmployeeTrackerPage() {
           </div>
         )}
 
-        {/* Pending / Failed Screenshot Upload Retry Bar */}
         {pendingCount > 0 && (
           <div className="p-4 rounded-xl border border-secondary/35 bg-secondary/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2.5 text-text-base">
@@ -1153,7 +1401,7 @@ export default function EmployeeTrackerPage() {
                   </>
                 ) : (
                   <>
-                    Uploading <strong>{pendingCount}</strong> compressed screenshot{pendingCount > 1 ? 's' : ''} to private storage…
+                    Saving <strong>{pendingCount}</strong> compressed screenshot{pendingCount > 1 ? 's' : ''} to Firebase…
                   </>
                 )}
               </span>
@@ -1172,19 +1420,16 @@ export default function EmployeeTrackerPage() {
 
         {/* Primary Status & Timer Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Live Control Card */}
           <div
             className={`lg:col-span-2 bg-card-base border rounded-2xl p-6 sm:p-8 flex flex-col justify-between gap-6 transition-all ${statusMeta.ringClass}`}
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <span
-                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border font-mono text-xs uppercase tracking-wider ${statusMeta.badgeClass}`}
-                >
-                  <span className={`w-2 h-2 rounded-full ${statusMeta.dotClass}`} />
-                  {statusMeta.label}
-                </span>
-              </div>
+              <span
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border font-mono text-xs uppercase tracking-wider ${statusMeta.badgeClass}`}
+              >
+                <span className={`w-2 h-2 rounded-full ${statusMeta.dotClass}`} />
+                {statusMeta.label}
+              </span>
 
               <div
                 className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border font-mono text-[11px] ${
@@ -1198,7 +1443,6 @@ export default function EmployeeTrackerPage() {
               </div>
             </div>
 
-            {/* Live Server-Synced Timer */}
             <div className="text-center py-4">
               <p className="font-mono text-[11px] uppercase tracking-[2.5px] text-text-muted mb-2">
                 {dashboard.currentStatus === 'on_break'
@@ -1225,7 +1469,6 @@ export default function EmployeeTrackerPage() {
               )}
             </div>
 
-            {/* Context-Aware Action Buttons + Dedicated Screen Sharing Button */}
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               {(dashboard.currentStatus === 'not_working' ||
                 dashboard.currentStatus === 'stopped') && (
@@ -1342,42 +1585,11 @@ export default function EmployeeTrackerPage() {
               )}
             </div>
 
-            {/* Inline Feedback right next to the buttons so errors/status are never missed */}
-            {(feedbackError || feedbackInfo) && (
-              <div
-                className={`rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3 border ${
-                  feedbackError
-                    ? 'border-red-500/35 bg-red-500/10 text-red-400'
-                    : 'border-primary/30 bg-primary/10 text-primary'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  {feedbackError ? (
-                    <AlertTriangle size={14} className="shrink-0" />
-                  ) : (
-                    <CheckCircle2 size={14} className="shrink-0" />
-                  )}
-                  <span>{feedbackError || feedbackInfo}</span>
-                </div>
-                {iframeBlocked && (
-                  <a
-                    href={typeof window !== 'undefined' ? window.location.href : '/work-tracker'}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider px-2.5 py-1 rounded bg-secondary text-white hover:opacity-90 shrink-0"
-                  >
-                    <ExternalLink size={11} /> New Tab
-                  </a>
-                )}
-              </div>
-            )}
-
             <p className="text-center text-[11px] text-text-muted leading-relaxed">
               Screenshots are captured automatically on <strong>Start Work</strong>, <strong>Break</strong>, <strong>Resume</strong>, and <strong>Stop Work</strong> only. Never during breaks. Single tab or window shares are rejected.
             </p>
           </div>
 
-          {/* Today's Summary Column */}
           <div className="space-y-4">
             <div className="bg-card-base border border-primary/20 rounded-2xl p-5 space-y-1">
               <div className="flex items-center justify-between text-text-muted">
@@ -1419,17 +1631,20 @@ export default function EmployeeTrackerPage() {
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-text-muted">Inactivity Auto-Stop</span>
-                <span className="font-mono text-text-base">
-                  {dashboard.settings.inactivityTimeoutMinutes} min
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
                 <span className="text-text-muted">Session Uploads</span>
                 <span className="font-mono text-text-base">
-                  {uploadedCount} uploaded{pendingCount > 0 ? ` · ${pendingCount} pending` : ''}
+                  {uploadedCount} saved{pendingCount > 0 ? ` · ${pendingCount} pending` : ''}
                 </span>
               </div>
+              {dashboard.employee.sessionExpiresAt && (
+                <div className="pt-2 border-t border-black/10 dark:border-white/10 text-[11px] text-text-muted">
+                  Login saved until{' '}
+                  <span className="font-mono text-text-base">
+                    {formatPktDateTime(dashboard.employee.sessionExpiresAt)} PKT
+                  </span>{' '}
+                  (resets from last login or active time)
+                </div>
+              )}
             </div>
           </div>
         </div>

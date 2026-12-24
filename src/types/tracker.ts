@@ -7,6 +7,7 @@ export type TrackerUserRole = 'admin' | 'employee';
 export type EmployeeStatus = 'not_working' | 'working' | 'on_break' | 'stopped';
 export type AdminLiveStatus = 'working' | 'on_break' | 'offline';
 export type ScreenshotEventType = 'start_work' | 'break_start' | 'resume_work' | 'stop_work';
+export type ScreenshotStorageBackend = 'firebase_storage' | 'server_private' | 'none';
 
 export type ActivityEventType =
   | 'start_work'
@@ -19,8 +20,23 @@ export type ActivityEventType =
   | 'consent_accepted'
   | 'browser_disconnect';
 
+export type TrackerAuthProvider = 'google' | 'microsoft' | 'password';
+
+export interface TrackerLoginLogDTO {
+  id: string;
+  uid: string;
+  email: string;
+  provider: TrackerAuthProvider;
+  event: 'login_verified' | 'authenticator_setup' | 'recovery_code_login' | 'session_resumed';
+  authenticatorVerified: boolean;
+  sessionExpiresAt: string;
+  userAgent?: string | null;
+  createdAt: string;
+}
+
 export interface TrackerUserDTO {
   id: string;
+  username?: string;
   email: string;
   name: string;
   department: string;
@@ -33,8 +49,26 @@ export interface TrackerUserDTO {
   createdAt: string;
   updatedAt: string;
   lastLoginAt: string | null;
+  lastActiveAt?: string | null;
+  lastAuthProvider?: TrackerAuthProvider | null;
+  authenticatorVerifiedAt?: string | null;
+  sessionExpiresAt?: string | null;
   totpEnabled?: boolean;
   recoveryCodesRemaining?: number;
+}
+
+export interface TrackerInviteDTO {
+  emailHash: string;
+  email: string;
+  name: string;
+  department: string;
+  jobTitle: string;
+  role: TrackerUserRole;
+  active: boolean;
+  invitedBy: string;
+  claimedByUid: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface WorkSessionDTO {
@@ -74,6 +108,9 @@ export interface ScreenshotMetaDTO {
   eventType: ScreenshotEventType;
   datePkt: string;
   capturedAt: string;
+  storageBackend?: ScreenshotStorageBackend;
+  storagePath?: string;
+  downloadUrl?: string | null;
   mimeType: 'image/webp' | 'image/jpeg';
   sizeBytes: number;
   width: number;
@@ -119,6 +156,11 @@ export interface AdminEmployeeOverviewDTO {
   activeStartedAt: string | null;
   lastStoppedAt: string | null;
   todayScreenshotsCount: number;
+  latestScreenshot?: ScreenshotMetaDTO | null;
+}
+
+export interface AdminRecentScreenshotDTO extends ScreenshotMetaDTO {
+  employeeName: string;
 }
 
 export interface AdminOverviewDTO {
@@ -135,6 +177,7 @@ export interface AdminOverviewDTO {
     totalStorageBytes: number;
   };
   employees: AdminEmployeeOverviewDTO[];
+  recentScreenshots: AdminRecentScreenshotDTO[];
   settings: TrackerSettingsDTO;
 }
 

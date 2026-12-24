@@ -1,8 +1,14 @@
 User-agent: *
 Allow: /
-Allow: /company
 Allow: /blog
 Allow: /careers
+Allow: /privacy
+Allow: /terms
+Disallow: /admin
+Disallow: /tracker-admin
+Disallow: /work-tracker
+Disallow: /employee
+Disallow: /api/
 Disallow: /images/default-lander-preview.svg
 Disallow: /OfficialPDF/
 Disallow: /card/

@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState, type ReactNode } from 'react';
-import { motion, useScroll, useSpring } from 'motion/react';
+import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react';
+import { motion, MotionConfig, useScroll, useSpring } from 'motion/react';
 import { ArrowUp } from 'lucide-react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { HelmetProvider } from 'react-helmet-async';
@@ -19,29 +19,54 @@ import Portfolio from './components/Portfolio';
 import Sectors from './components/Sectors';
 import WhyChooseUs from './components/WhyChooseUs';
 import Tools from './components/Tools';
-import Blog from './components/Blog';
-import BlogEditor from './components/BlogEditor';
-import BlogPost from './components/BlogPost';
-import PrivacyPolicy from './components/PrivacyPolicy';
-import TermsOfService from './components/TermsOfService';
-import Careers from './components/Careers';
-import JobDetails from './components/JobDetails';
 import Contact from './components/Contact';
 import Footer from './components/Footer';
 import CustomCursor from './components/CustomCursor';
-import QuoteModal from './components/QuoteModal';
-import { NotFound, Forbidden, NotImplemented, ServerError } from './components/ErrorPages';
+
+// Lazy-loaded routes & modals so the initial page load stays fast and lightweight
+const QuoteModal = lazy(() => import('./components/QuoteModal'));
+const Blog = lazy(() => import('./components/Blog'));
+const BlogEditor = lazy(() => import('./components/BlogEditor'));
+const BlogPost = lazy(() => import('./components/BlogPost'));
+const PrivacyPolicy = lazy(() => import('./components/PrivacyPolicy'));
+const TermsOfService = lazy(() => import('./components/TermsOfService'));
+const Careers = lazy(() => import('./components/Careers'));
+const JobDetails = lazy(() => import('./components/JobDetails'));
+
+const NotFound = lazy(() => import('./components/ErrorPages').then((m) => ({ default: m.NotFound })));
+const Forbidden = lazy(() => import('./components/ErrorPages').then((m) => ({ default: m.Forbidden })));
+const NotImplemented = lazy(() => import('./components/ErrorPages').then((m) => ({ default: m.NotImplemented })));
+const ServerError = lazy(() => import('./components/ErrorPages').then((m) => ({ default: m.ServerError })));
 
 // Public Identity Portal Components
-import PortalHome from './components/portal/PortalHome';
-import BusinessCardsPage from './components/portal/BusinessCardsPage';
-import BrochuresPage from './components/portal/BrochuresPage';
-import ProfilesPage from './components/portal/ProfilesPage';
-import DirectVisitingCard from './components/portal/DirectVisitingCard';
+const PortalHome = lazy(() => import('./components/portal/PortalHome'));
+const BusinessCardsPage = lazy(() => import('./components/portal/BusinessCardsPage'));
+const BrochuresPage = lazy(() => import('./components/portal/BrochuresPage'));
+const ProfilesPage = lazy(() => import('./components/portal/ProfilesPage'));
+const DirectVisitingCard = lazy(() => import('./components/portal/DirectVisitingCard'));
 
 // Employee Work Tracker & Admin Console
-import EmployeeTrackerPage from './components/tracker/EmployeeTrackerPage';
-import AdminTrackerPage from './components/tracker/AdminTrackerPage';
+const EmployeeTrackerPage = lazy(() => import('./components/tracker/EmployeeTrackerPage'));
+const AdminTrackerPage = lazy(() => import('./components/tracker/AdminTrackerPage'));
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-screen bg-bg-base flex items-center justify-center">
+      <div className="w-8 h-8 rounded-full border-2 border-primary/25 border-t-primary animate-spin" aria-label="Loading" />
+    </div>
+  );
+}
+
+function RouteAwareCursor() {
+  const { pathname } = useLocation();
+  const isDashboard =
+    pathname.startsWith('/tracker-admin') ||
+    pathname.startsWith('/work-tracker') ||
+    pathname.startsWith('/employee') ||
+    pathname.startsWith('/admin');
+  if (isDashboard) return null;
+  return <CustomCursor />;
+}
 
 function ScrollToAnchor() {
   const location = useLocation();
@@ -130,9 +155,10 @@ export default function App() {
 
   useEffect(() => {
     const handleScroll = () => {
-      setShowScrollTop(window.scrollY > 300);
+      const next = window.scrollY > 300;
+      setShowScrollTop((prev) => (prev !== next ? next : prev));
     };
-    window.addEventListener('scroll', handleScroll);
+    window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
@@ -141,21 +167,23 @@ export default function App() {
   };
 
   return (
-    <UserProvider>
-      <HelmetProvider>
-        <ThemeProvider>
-          <BrowserRouter>
-            <ScrollToAnchor />
-            <SPAQueryRouter />
-            <div className="min-h-screen bg-bg-base text-text-base selection:bg-primary selection:text-[#0a0f1e]">
-              <CustomCursor />
-              
-              <motion.div
-                className="fixed top-0 left-0 right-0 h-1 bg-primary z-[60] origin-left shadow-[0_0_15px_#00c9a7]"
-                style={{ scaleX }}
-              />
+    <MotionConfig reducedMotion="user">
+      <UserProvider>
+        <HelmetProvider>
+          <ThemeProvider>
+            <BrowserRouter>
+              <ScrollToAnchor />
+              <SPAQueryRouter />
+              <div className="min-h-screen bg-bg-base text-text-base selection:bg-primary selection:text-[#0a0f1e]">
+                <RouteAwareCursor />
+                
+                <motion.div
+                  className="fixed top-0 left-0 right-0 h-1 bg-primary z-[60] origin-left shadow-[0_0_15px_#00c9a7]"
+                  style={{ scaleX }}
+                />
 
-              <Routes>
+                <Suspense fallback={<RouteLoadingFallback />}>
+                <Routes>
                 {/* Main Corporate Landing Page (Default on open) */}
                 <Route path="/" element={<MainLandingPage onOpenQuote={() => setIsQuoteModalOpen(true)} />} />
                 <Route path="/company" element={<MainLandingPage onOpenQuote={() => setIsQuoteModalOpen(true)} />} />
@@ -297,8 +325,13 @@ export default function App() {
                 <Route path="/500" element={<ServerError />} />
                 <Route path="*" element={<NotFound />} />
               </Routes>
+                </Suspense>
 
-              <QuoteModal isOpen={isQuoteModalOpen} onClose={() => setIsQuoteModalOpen(false)} />
+              {isQuoteModalOpen && (
+                <Suspense fallback={null}>
+                  <QuoteModal isOpen={isQuoteModalOpen} onClose={() => setIsQuoteModalOpen(false)} />
+                </Suspense>
+              )}
 
               {/* Back to Top */}
               <button
@@ -315,5 +348,6 @@ export default function App() {
         </ThemeProvider>
       </HelmetProvider>
     </UserProvider>
+    </MotionConfig>
   );
 }

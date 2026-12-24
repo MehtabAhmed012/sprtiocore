@@ -28,9 +28,11 @@ export default function Navbar({ onOpenQuote }: NavbarProps) {
 
   useEffect(() => {
     const handleScroll = () => {
-      setIsScrolled(window.scrollY > 80);
+      const scrolled = window.scrollY > 80;
+      setIsScrolled((prev) => (prev !== scrolled ? scrolled : prev));
     };
-    window.addEventListener('scroll', handleScroll);
+    handleScroll();
+    window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
@@ -49,7 +51,8 @@ export default function Navbar({ onOpenQuote }: NavbarProps) {
             <img 
               src="/images/logo.png" 
               alt="SpatioCore Logo" 
-              className="w-full h-full object-contain p-1 grayscale group-hover:grayscale-0 transition-all duration-700"
+              decoding="async"
+              className="w-full h-full object-contain p-1 grayscale group-hover:grayscale-0 transition-all duration-500"
             />
             <div className="absolute inset-0 bg-primary/10 group-hover:bg-transparent transition-colors duration-500" />
           </div>

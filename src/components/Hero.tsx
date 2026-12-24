@@ -9,25 +9,35 @@ const stats = [
   { value: 98, label: 'Client Satisfaction', suffix: '%' },
 ];
 
-function CountUp({ value, suffix }: { value: number, suffix: string }) {
+function CountUp({ value, suffix }: { value: number; suffix: string }) {
   const [count, setCount] = useState(0);
 
   useEffect(() => {
-    let start = 0;
-    const duration = 2000;
-    const timer = setInterval(() => {
-      start += Math.ceil(value / 40);
-      if (start >= value) {
-        setCount(value);
-        clearInterval(timer);
-      } else {
-        setCount(start);
+    const duration = 1600;
+    const startTime = performance.now();
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - startTime) / duration);
+      // Ease-out cubic for crisp landing
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const next = Math.round(eased * value);
+      setCount((prev) => (prev !== next ? next : prev));
+      if (progress < 1) {
+        rafId = window.requestAnimationFrame(tick);
       }
-    }, duration / 40);
-    return () => clearInterval(timer);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
   }, [value]);
 
-  return <>{count}{suffix}</>;
+  return (
+    <>
+      {count}
+      {suffix}
+    </>
+  );
 }
 
 interface HeroProps {
@@ -42,6 +52,8 @@ export default function Hero({ onOpenQuote }: HeroProps) {
         <img 
           src="https://images.unsplash.com/photo-1446776811953-b23d57bd21aa?w=1600" 
           alt="Satellite Earth View" 
+          decoding="async"
+          fetchPriority="high"
           className="w-full h-full object-cover opacity-20 grayscale brightness-50"
         />
         <div className="absolute inset-0 bg-gradient-to-b from-bg-base/80 via-transparent to-bg-base" />
@@ -123,12 +135,12 @@ export default function Hero({ onOpenQuote }: HeroProps) {
           className="relative aspect-square flex items-center justify-center pointer-events-none"
         >
           {/* Animated Circles for Globe effect */}
-          <div className="absolute w-[80%] h-[80%] border border-primary/20 rounded-full animate-[spin_20s_linear_infinite]" />
-          <div className="absolute w-[80%] h-[80%] border border-primary/20 rounded-full animate-[spin_25s_linear_infinite_reverse] rotate-45" />
-          <div className="absolute w-[80%] h-[80%] border border-primary/20 rounded-full animate-[spin_30s_linear_infinite] -rotate-45" />
+          <div className="absolute w-[80%] h-[80%] border border-primary/20 rounded-full animate-[spin_20s_linear_infinite] will-change-transform" />
+          <div className="absolute w-[80%] h-[80%] border border-primary/20 rounded-full animate-[spin_25s_linear_infinite_reverse] rotate-45 will-change-transform" />
+          <div className="absolute w-[80%] h-[80%] border border-primary/20 rounded-full animate-[spin_30s_linear_infinite] -rotate-45 will-change-transform" />
           
           <div className="relative w-full h-full flex items-center justify-center">
-             <div className="w-[60%] h-[60%] bg-primary/10 rounded-full blur-[80px]" />
+             <div className="w-[75%] h-[75%] rounded-full bg-[radial-gradient(circle,rgba(0,201,167,0.18)_0%,rgba(0,201,167,0.06)_40%,transparent_72%)]" />
              <div className="absolute text-primary/30">
                <svg width="400" height="400" viewBox="0 0 400 400" fill="none" xmlns="http://www.w3.org/2000/svg">
                   <circle cx="200" cy="200" r="150" stroke="currentColor" strokeWidth="0.5" strokeDasharray="4 4" />
