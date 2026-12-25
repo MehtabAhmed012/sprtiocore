@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Users,
@@ -43,7 +43,15 @@ import {
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import TrackerShell from './TrackerShell';
+import DepartmentAnalyticsCharts from './DepartmentAnalyticsCharts';
 import { PrivateScreenshotThumb, ScreenshotLightbox } from './ScreenshotLightbox';
+import {
+  DEFAULT_TRACKER_DEPARTMENT,
+  getDepartmentMeta,
+  getDepartmentOptionsWithCurrent,
+  isOfficialDepartment,
+  TRACKER_DEPARTMENTS,
+} from '../../constants/departments';
 import {
   auth,
   detectAuthProvider,
@@ -155,8 +163,8 @@ export default function AdminTrackerPage() {
   const [securityRecord, setSecurityRecord] = useState<TrackerSecurityRecord | null>(null);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
 
-  // Login form state
-  const [identifier, setIdentifier] = useState('');
+  // Login form state (static admin login ID)
+  const STATIC_ADMIN_LOGIN_EMAIL = 'spatiocoretech@outlook.com';
   const [password, setPassword] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [oauthBusy, setOauthBusy] = useState<'google' | 'microsoft' | null>(null);
@@ -171,7 +179,7 @@ export default function AdminTrackerPage() {
   // Profile setup state
   const [pendingInvite, setPendingInvite] = useState<TrackerInviteDTO | null>(null);
   const [setupName, setSetupName] = useState('');
-  const [setupDept, setSetupDept] = useState('Administration');
+  const [setupDept, setSetupDept] = useState<string>(DEFAULT_TRACKER_DEPARTMENT);
   const [setupTitle, setSetupTitle] = useState('System Administrator');
   const [setupBusy, setSetupBusy] = useState(false);
 
@@ -201,18 +209,19 @@ export default function AdminTrackerPage() {
   const [editingEmployee, setEditingEmployee] = useState<TrackerUserDTO | null>(null);
   const [confirmToggleId, setConfirmToggleId] = useState<string | null>(null);
   const [empFormSubmitting, setEmpFormSubmitting] = useState(false);
+  const [employeeDepartmentFilter, setEmployeeDepartmentFilter] = useState<string>('all');
   const [createForm, setCreateForm] = useState({
     name: '',
     usernameOrEmail: '',
     password: '',
-    department: 'GIS & Operations',
+    department: DEFAULT_TRACKER_DEPARTMENT as string,
     jobTitle: 'GIS Analyst',
     role: 'employee' as TrackerUserRole,
   });
   const [inviteForm, setInviteForm] = useState({
     name: '',
     email: '',
-    department: 'GIS & Operations',
+    department: DEFAULT_TRACKER_DEPARTMENT as string,
     jobTitle: 'GIS Analyst',
     role: 'employee' as TrackerUserRole,
   });
@@ -224,11 +233,70 @@ export default function AdminTrackerPage() {
 
   // Reports tab state
   const todayDefault = getCurrentPktDateInput(serverOffsetMs);
+  const [reportDepartmentFilter, setReportDepartmentFilter] = useState<string>('all');
   const [reportEmployeeFilter, setReportEmployeeFilter] = useState<string>('all');
   const [reportStartDate, setReportStartDate] = useState<string>(todayDefault);
   const [reportEndDate, setReportEndDate] = useState<string>(todayDefault);
   const [reports, setReports] = useState<AdminReportsDTO | null>(null);
   const [loadingReports, setLoadingReports] = useState(false);
+
+  const employeeDepartmentOptions = useMemo<string[]>(() => {
+    const extras = new Set<string>();
+    for (const emp of employees) {
+      const clean = (emp.department || '').trim();
+      if (clean && !isOfficialDepartment(clean)) extras.add(clean);
+    }
+    return [...TRACKER_DEPARTMENTS, ...Array.from(extras).sort()];
+  }, [employees]);
+
+  const filteredEmployees = useMemo<TrackerUserDTO[]>(() => {
+    if (employeeDepartmentFilter === 'all') return employees;
+    return employees.filter(
+      (emp) => (emp.department || '').trim() === employeeDepartmentFilter
+    );
+  }, [employees, employeeDepartmentFilter]);
+
+  const reportDepartmentOptions = useMemo<string[]>(() => {
+    const extras = new Set<string>();
+    for (const emp of employees) {
+      const clean = (emp.department || '').trim();
+      if (clean && !isOfficialDepartment(clean)) extras.add(clean);
+    }
+    if (reports) {
+      for (const s of reports.sessions) {
+        const clean = (s.department || '').trim();
+        if (clean && !isOfficialDepartment(clean)) extras.add(clean);
+      }
+    }
+    return [...TRACKER_DEPARTMENTS, ...Array.from(extras).sort()];
+  }, [employees, reports]);
+
+  const reportEmployeeOptions = useMemo<TrackerUserDTO[]>(() => {
+    if (reportDepartmentFilter === 'all') return employees;
+    return employees.filter(
+      (emp) => (emp.department || '').trim() === reportDepartmentFilter
+    );
+  }, [employees, reportDepartmentFilter]);
+
+  const filteredReports = useMemo<AdminReportsDTO | null>(() => {
+    if (!reports) return null;
+    if (reportDepartmentFilter === 'all') return reports;
+    const sessions = reports.sessions.filter(
+      (s) => (s.department || '').trim() === reportDepartmentFilter
+    );
+    let totalWorkSeconds = 0;
+    let totalBreakSeconds = 0;
+    for (const s of sessions) {
+      totalWorkSeconds += Math.max(0, s.computedWorkSeconds || 0);
+      totalBreakSeconds += Math.max(0, s.computedBreakSeconds || 0);
+    }
+    return {
+      ...reports,
+      totalWorkSeconds,
+      totalBreakSeconds,
+      sessions,
+    };
+  }, [reports, reportDepartmentFilter]);
 
   // Lightbox state
   const [lightboxShot, setLightboxShot] = useState<{
@@ -547,7 +615,7 @@ export default function AdminTrackerPage() {
     setAuthBusy(true);
     isFreshLoginRef.current = true;
     try {
-      await loginWithUsernameOrEmail(identifier, password);
+      await loginWithUsernameOrEmail(STATIC_ADMIN_LOGIN_EMAIL, password);
       setPassword('');
     } catch (err) {
       isFreshLoginRef.current = false;
@@ -577,7 +645,7 @@ export default function AdminTrackerPage() {
     setAuthError(null);
     setAuthInfo(null);
     try {
-      await sendResetPassword(identifier);
+      await sendResetPassword(STATIC_ADMIN_LOGIN_EMAIL);
       setAuthInfo('Password reset email sent. Check your inbox and junk/spam folder.');
     } catch (err) {
       setAuthError(formatFriendlyAuthError(err));
@@ -863,7 +931,7 @@ export default function AdminTrackerPage() {
         name: '',
         usernameOrEmail: '',
         password: '',
-        department: 'GIS & Operations',
+        department: DEFAULT_TRACKER_DEPARTMENT,
         jobTitle: 'GIS Analyst',
         role: 'employee',
       });
@@ -892,7 +960,7 @@ export default function AdminTrackerPage() {
       setInviteForm({
         name: '',
         email: '',
-        department: 'GIS & Operations',
+        department: DEFAULT_TRACKER_DEPARTMENT,
         jobTitle: 'GIS Analyst',
         role: 'employee',
       });
@@ -965,8 +1033,8 @@ export default function AdminTrackerPage() {
   };
 
   const handleExportCsv = () => {
-    if (!reports) return;
-    exportReportsToCsv(reports);
+    if (!filteredReports) return;
+    exportReportsToCsv(filteredReports);
     showNotice('success', 'Attendance CSV downloaded.');
   };
 
@@ -1254,12 +1322,18 @@ export default function AdminTrackerPage() {
               <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
                 Department
               </label>
-              <input
+              <select
                 required
                 value={setupDept}
                 onChange={(e) => setSetupDept(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-              />
+              >
+                {getDepartmentOptionsWithCurrent(setupDept).map((dept) => (
+                  <option key={dept} value={dept} className="bg-card-base text-text-base">
+                    {dept}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="space-y-1.5">
               <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
@@ -1581,7 +1655,7 @@ export default function AdminTrackerPage() {
               </span>
               <h2 className="font-display text-xl font-bold text-text-base">Admin Sign In</h2>
               <p className="text-xs text-text-muted leading-relaxed">
-                Sign in with your username/email and password, or use Google / Microsoft. Your session stays saved for <strong>7 days</strong> and resets every time you return or log in.
+                Enter your password for <strong>{STATIC_ADMIN_LOGIN_EMAIL}</strong>. Your session stays saved for <strong>7 days</strong> and resets every time you return or log in.
               </p>
             </div>
 
@@ -1598,50 +1672,20 @@ export default function AdminTrackerPage() {
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={authBusy || oauthBusy !== null}
-                onClick={() => void handleOAuthLogin('google')}
-                className="py-2.5 px-3 rounded-xl border border-primary/30 bg-primary/10 text-text-base font-semibold text-xs hover:bg-primary/20 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {oauthBusy === 'google' ? <Loader2 size={14} className="animate-spin" /> : null}
-                <span>Google Sign In</span>
-              </button>
-              <button
-                type="button"
-                disabled={authBusy || oauthBusy !== null}
-                onClick={() => void handleOAuthLogin('microsoft')}
-                className="py-2.5 px-3 rounded-xl border border-secondary/35 bg-secondary/10 text-text-base font-semibold text-xs hover:bg-secondary/20 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {oauthBusy === 'microsoft' ? <Loader2 size={14} className="animate-spin" /> : null}
-                <span>Microsoft</span>
-              </button>
-            </div>
-
-            <div className="relative flex items-center gap-3">
-              <div className="flex-1 h-px bg-black/10 dark:bg-white/10" />
-              <span className="font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                Or username / email
-              </span>
-              <div className="flex-1 h-px bg-black/10 dark:bg-white/10" />
-            </div>
-
             <form onSubmit={handlePasswordLogin} className="space-y-4">
               <div className="space-y-1.5">
                 <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                  Admin Username or Email
+                  Admin Login ID
                 </label>
                 <div className="relative">
                   <UserIcon size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" />
                   <input
-                    type="text"
-                    required
+                    type="email"
+                    readOnly
                     autoComplete="username"
-                    value={identifier}
-                    onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder="mehtabahmed.isb@gmail.com or spatiocoretech@outlook.com"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
+                    value={STATIC_ADMIN_LOGIN_EMAIL}
+                    aria-label="Admin Login ID"
+                    className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm font-mono text-text-base/85 cursor-not-allowed focus:outline-none select-all"
                   />
                 </div>
               </div>
@@ -1666,7 +1710,7 @@ export default function AdminTrackerPage() {
 
               <button
                 type="submit"
-                disabled={authBusy || oauthBusy !== null}
+                disabled={authBusy}
                 className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
               >
                 {authBusy ? (
@@ -1914,6 +1958,22 @@ export default function AdminTrackerPage() {
               )}
             </div>
 
+            {/* Department-Wise & Per-Employee Analytics Graphs (Today) */}
+            {overview && (
+              <DepartmentAnalyticsCharts
+                mode="live"
+                title="Live Department Analytics (Today)"
+                subtitle="Real-time work and break hours across all 8 departments and individual employees."
+                liveEmployees={overview.employees}
+                onSelectEmployee={(empId) => {
+                  setReportDepartmentFilter('all');
+                  setReportEmployeeFilter(empId);
+                  setActiveTab('reports');
+                  void loadReports(empId);
+                }}
+              />
+            )}
+
             {/* Latest Live Captures Gallery */}
             {overview && (
               <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl overflow-hidden">
@@ -2022,12 +2082,40 @@ export default function AdminTrackerPage() {
             </div>
 
             <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-black/10 dark:border-white/10 font-mono text-[11px] uppercase tracking-wider text-text-muted">
-                Registered Employees ({employees.length})
+              <div className="px-5 py-3.5 border-b border-black/10 dark:border-white/10 flex flex-wrap items-center justify-between gap-3">
+                <div className="font-mono text-[11px] uppercase tracking-wider text-text-muted">
+                  Registered Employees ({filteredEmployees.length}
+                  {employeeDepartmentFilter !== 'all' ? ` of ${employees.length}` : ''})
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                    Department:
+                  </label>
+                  <select
+                    value={employeeDepartmentFilter}
+                    onChange={(e) => setEmployeeDepartmentFilter(e.target.value)}
+                    className="px-3 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base max-w-[260px]"
+                  >
+                    <option value="all" className="bg-card-base text-text-base">
+                      All Departments (8)
+                    </option>
+                    {employeeDepartmentOptions.map((dept) => (
+                      <option key={dept} value={dept} className="bg-card-base text-text-base">
+                        {dept}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
-              {employees.length === 0 ? (
+              {filteredEmployees.length === 0 ? (
                 <div className="p-8 text-center text-xs text-text-muted">
-                  No employee accounts yet. Click <strong>Create Login Account</strong> to add one.
+                  {employees.length === 0 ? (
+                    <>
+                      No employee accounts yet. Click <strong>Create Login Account</strong> to add one.
+                    </>
+                  ) : (
+                    <>No employees assigned to this department yet.</>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -2043,7 +2131,9 @@ export default function AdminTrackerPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-black/10 dark:divide-white/10">
-                      {employees.map((emp) => (
+                      {filteredEmployees.map((emp) => {
+                        const deptMeta = getDepartmentMeta(emp.department);
+                        return (
                         <tr key={emp.id}>
                           <td className="px-5 py-3.5">
                             <div className="font-semibold text-text-base">{emp.name}</div>
@@ -2052,8 +2142,17 @@ export default function AdminTrackerPage() {
                               {emp.email}
                             </div>
                           </td>
-                          <td className="px-5 py-3.5 text-text-muted">
-                            {emp.department} · {emp.jobTitle}
+                          <td className="px-5 py-3.5">
+                            <div className="flex items-center gap-1.5 text-text-base font-medium">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: deptMeta.dotColor }}
+                              />
+                              <span>{emp.department || 'Unassigned'}</span>
+                            </div>
+                            <div className="font-mono text-[10px] text-text-muted pl-3.5">
+                              {emp.jobTitle}
+                            </div>
                           </td>
                           <td className="px-5 py-3.5">
                             <span
@@ -2110,7 +2209,8 @@ export default function AdminTrackerPage() {
                             </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -2166,6 +2266,34 @@ export default function AdminTrackerPage() {
             <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-5 flex flex-wrap items-end gap-4">
               <div className="space-y-1.5">
                 <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                  Department
+                </label>
+                <select
+                  value={reportDepartmentFilter}
+                  onChange={(e) => {
+                    const nextDept = e.target.value;
+                    setReportDepartmentFilter(nextDept);
+                    if (nextDept !== 'all' && reportEmployeeFilter !== 'all') {
+                      const chosen = employees.find((emp) => emp.id === reportEmployeeFilter);
+                      if (chosen && (chosen.department || '').trim() !== nextDept) {
+                        setReportEmployeeFilter('all');
+                      }
+                    }
+                  }}
+                  className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base max-w-[260px]"
+                >
+                  <option value="all" className="bg-card-base text-text-base">
+                    All Departments (8)
+                  </option>
+                  {reportDepartmentOptions.map((dept) => (
+                    <option key={dept} value={dept} className="bg-card-base text-text-base">
+                      {dept}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
                   Employee
                 </label>
                 <select
@@ -2173,9 +2301,11 @@ export default function AdminTrackerPage() {
                   onChange={(e) => setReportEmployeeFilter(e.target.value)}
                   className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
                 >
-                  <option value="all">All Employees</option>
-                  {employees.map((e) => (
-                    <option key={e.id} value={e.id}>
+                  <option value="all" className="bg-card-base text-text-base">
+                    {reportDepartmentFilter === 'all' ? 'All Employees' : 'All in Department'}
+                  </option>
+                  {reportEmployeeOptions.map((e) => (
+                    <option key={e.id} value={e.id} className="bg-card-base text-text-base">
                       {e.name}
                     </option>
                   ))}
@@ -2215,7 +2345,7 @@ export default function AdminTrackerPage() {
               <button
                 type="button"
                 onClick={handleExportCsv}
-                disabled={!reports || reports.sessions.length === 0}
+                disabled={!filteredReports || filteredReports.sessions.length === 0}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-secondary/40 bg-secondary/10 text-secondary font-bold text-xs uppercase tracking-wider hover:bg-secondary/20 disabled:opacity-45 cursor-pointer"
               >
                 <Download size={14} />
@@ -2223,36 +2353,50 @@ export default function AdminTrackerPage() {
               </button>
             </div>
 
-            {reports && (
+            {filteredReports && (
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="bg-card-base border border-primary/20 rounded-2xl p-4">
                   <div className="font-mono text-[10px] uppercase text-text-muted">Total Work</div>
                   <div className="font-mono text-2xl font-bold text-primary mt-1">
-                    {formatHumanDuration(reports.totalWorkSeconds)}
+                    {formatHumanDuration(filteredReports.totalWorkSeconds)}
                   </div>
                 </div>
                 <div className="bg-card-base border border-accent/20 rounded-2xl p-4">
                   <div className="font-mono text-[10px] uppercase text-text-muted">Total Break</div>
                   <div className="font-mono text-2xl font-bold text-accent mt-1">
-                    {formatHumanDuration(reports.totalBreakSeconds)}
+                    {formatHumanDuration(filteredReports.totalBreakSeconds)}
                   </div>
                 </div>
                 <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-4">
                   <div className="font-mono text-[10px] uppercase text-text-muted">Sessions</div>
                   <div className="font-mono text-2xl font-bold text-text-base mt-1">
-                    {reports.sessions.length}
+                    {filteredReports.sessions.length}
                   </div>
                 </div>
               </div>
             )}
 
+            {reports && (
+              <DepartmentAnalyticsCharts
+                mode="report"
+                title="Department-Wise & Employee Report Graphs"
+                subtitle={`Work and break breakdown across all 8 departments from ${reports.startDate} to ${reports.endDate} (PKT).`}
+                reportSessions={reports.sessions}
+                onSelectEmployee={(empId) => {
+                  setReportDepartmentFilter('all');
+                  setReportEmployeeFilter(empId);
+                  void loadReports(empId);
+                }}
+              />
+            )}
+
             <div className="space-y-4">
-              {!reports || reports.sessions.length === 0 ? (
+              {!filteredReports || filteredReports.sessions.length === 0 ? (
                 <div className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-10 text-center text-sm text-text-muted">
-                  No sessions found for the selected date range.
+                  No sessions found for the selected filters and date range.
                 </div>
               ) : (
-                reports.sessions.map((s) => (
+                filteredReports.sessions.map((s) => (
                   <div
                     key={s.id}
                     className="bg-card-base border border-black/10 dark:border-white/10 rounded-2xl p-5 space-y-4"
@@ -2634,20 +2778,30 @@ export default function AdminTrackerPage() {
               onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
               className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
             />
-            <div className="grid grid-cols-2 gap-3">
-              <input
-                required
-                placeholder="Department"
-                value={createForm.department}
-                onChange={(e) => setCreateForm({ ...createForm, department: e.target.value })}
-                className="px-3 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
-              />
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                  Department
+                </label>
+                <select
+                  required
+                  value={createForm.department}
+                  onChange={(e) => setCreateForm({ ...createForm, department: e.target.value })}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
+                >
+                  {TRACKER_DEPARTMENTS.map((dept) => (
+                    <option key={dept} value={dept} className="bg-card-base text-text-base">
+                      {dept}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <input
                 required
                 placeholder="Job Title"
                 value={createForm.jobTitle}
                 onChange={(e) => setCreateForm({ ...createForm, jobTitle: e.target.value })}
-                className="px-3 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
               />
             </div>
             <select
@@ -2699,20 +2853,30 @@ export default function AdminTrackerPage() {
               onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
               className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
             />
-            <div className="grid grid-cols-2 gap-3">
-              <input
-                required
-                placeholder="Department"
-                value={inviteForm.department}
-                onChange={(e) => setInviteForm({ ...inviteForm, department: e.target.value })}
-                className="px-3 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
-              />
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                  Department
+                </label>
+                <select
+                  required
+                  value={inviteForm.department}
+                  onChange={(e) => setInviteForm({ ...inviteForm, department: e.target.value })}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
+                >
+                  {TRACKER_DEPARTMENTS.map((dept) => (
+                    <option key={dept} value={dept} className="bg-card-base text-text-base">
+                      {dept}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <input
                 required
                 placeholder="Job Title"
                 value={inviteForm.jobTitle}
                 onChange={(e) => setInviteForm({ ...inviteForm, jobTitle: e.target.value })}
-                className="px-3 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-xs text-text-base"
               />
             </div>
             <select
@@ -2756,13 +2920,23 @@ export default function AdminTrackerPage() {
               onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
               className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
             />
-            <input
-              required
-              placeholder="Department"
-              value={editForm.department}
-              onChange={(e) => setEditForm({ ...editForm, department: e.target.value })}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
-            />
+            <div className="space-y-1">
+              <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
+                Department
+              </label>
+              <select
+                required
+                value={editForm.department}
+                onChange={(e) => setEditForm({ ...editForm, department: e.target.value })}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 text-sm text-text-base"
+              >
+                {getDepartmentOptionsWithCurrent(editForm.department).map((dept) => (
+                  <option key={dept} value={dept} className="bg-card-base text-text-base">
+                    {dept}
+                  </option>
+                ))}
+              </select>
+            </div>
             <input
               required
               placeholder="Job Title"

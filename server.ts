@@ -2,8 +2,8 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
-import { createPrivateScreenshotRouter } from './server/tracker/privateScreenshots';
-import { registerSeoRoutes } from './server/seoRoutes';
+import { createPrivateScreenshotRouter } from './server/tracker/privateScreenshots.ts';
+import { registerSeoRoutes } from './server/seoRoutes.ts';
 
 async function startServer() {
   const app = express();

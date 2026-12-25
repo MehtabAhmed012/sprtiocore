@@ -32,11 +32,13 @@ import {
 import TrackerShell from './TrackerShell';
 import ConsentModal from './ConsentModal';
 import {
+  DEFAULT_TRACKER_DEPARTMENT,
+  getDepartmentOptionsWithCurrent,
+} from '../../constants/departments';
+import {
   auth,
   detectAuthProvider,
   formatFriendlyAuthError,
-  loginWithGoogle,
-  loginWithMicrosoft,
   loginWithUsernameOrEmail,
   logout,
   onAuthStateChanged,
@@ -137,7 +139,7 @@ export default function EmployeeTrackerPage() {
   // Profile setup for invited employees signing in for first time
   const [pendingInvite, setPendingInvite] = useState<TrackerInviteDTO | null>(null);
   const [setupName, setSetupName] = useState('');
-  const [setupDept, setSetupDept] = useState('Operations');
+  const [setupDept, setSetupDept] = useState<string>(DEFAULT_TRACKER_DEPARTMENT);
   const [setupTitle, setSetupTitle] = useState('Team Member');
   const [setupSubmitting, setSetupSubmitting] = useState(false);
 
@@ -145,7 +147,6 @@ export default function EmployeeTrackerPage() {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
-  const [oauthBusy, setOauthBusy] = useState<'google' | 'microsoft' | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // UI & Action state
@@ -610,22 +611,6 @@ export default function EmployeeTrackerPage() {
     }
   };
 
-  const handleOAuthLogin = async (provider: 'google' | 'microsoft') => {
-    setLoginError(null);
-    setAutoStopNotice(null);
-    setOauthBusy(provider);
-    isFreshLoginRef.current = true;
-    try {
-      if (provider === 'google') await loginWithGoogle();
-      else await loginWithMicrosoft();
-    } catch (err) {
-      isFreshLoginRef.current = false;
-      setLoginError(formatFriendlyAuthError(err));
-    } finally {
-      setOauthBusy(null);
-    }
-  };
-
   const handleCompleteProfileSetup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!firebaseUser) return;
@@ -1061,12 +1046,18 @@ export default function EmployeeTrackerPage() {
               <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
                 Department
               </label>
-              <input
+              <select
                 required
                 value={setupDept}
                 onChange={(e) => setSetupDept(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-black/15 dark:border-white/15 focus:border-primary focus:outline-none text-sm text-text-base"
-              />
+              >
+                {getDepartmentOptionsWithCurrent(setupDept).map((dept) => (
+                  <option key={dept} value={dept} className="bg-card-base text-text-base">
+                    {dept}
+                  </option>
+                ))}
+              </select>
             </div>
             <div className="space-y-1.5">
               <label className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">
@@ -1206,7 +1197,7 @@ export default function EmployeeTrackerPage() {
 
               <button
                 type="submit"
-                disabled={loginLoading || oauthBusy !== null}
+                disabled={loginLoading}
                 className="w-full py-3 rounded-xl bg-primary text-[#0a0f1e] font-bold text-xs uppercase tracking-widest hover:opacity-90 disabled:opacity-50 transition-opacity flex items-center justify-center gap-2 cursor-pointer"
               >
                 {loginLoading ? (
@@ -1222,35 +1213,6 @@ export default function EmployeeTrackerPage() {
                 )}
               </button>
             </form>
-
-            <div className="relative flex items-center gap-3">
-              <div className="flex-1 h-px bg-black/10 dark:bg-white/10" />
-              <span className="font-mono text-[10px] uppercase tracking-wider text-text-muted">
-                Or invited email
-              </span>
-              <div className="flex-1 h-px bg-black/10 dark:bg-white/10" />
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={loginLoading || oauthBusy !== null}
-                onClick={() => void handleOAuthLogin('google')}
-                className="py-2.5 px-3 rounded-xl border border-black/15 dark:border-white/15 hover:border-primary/50 bg-black/5 dark:bg-white/5 text-xs font-semibold text-text-base flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                {oauthBusy === 'google' ? <Loader2 size={14} className="animate-spin" /> : null}
-                <span>Google</span>
-              </button>
-              <button
-                type="button"
-                disabled={loginLoading || oauthBusy !== null}
-                onClick={() => void handleOAuthLogin('microsoft')}
-                className="py-2.5 px-3 rounded-xl border border-black/15 dark:border-white/15 hover:border-primary/50 bg-black/5 dark:bg-white/5 text-xs font-semibold text-text-base flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                {oauthBusy === 'microsoft' ? <Loader2 size={14} className="animate-spin" /> : null}
-                <span>Microsoft</span>
-              </button>
-            </div>
 
             <div className="pt-4 border-t border-black/10 dark:border-white/10 flex items-center justify-between text-[11px] font-mono text-text-muted">
               <span>{browserSupport.browserName}</span>

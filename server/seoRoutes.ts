@@ -6,7 +6,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { Express, Request, Response } from 'express';
-import { OFFICIAL_BLOG_POSTS } from '../src/constants/blogData';
+import { OFFICIAL_BLOG_POSTS } from '../src/constants/blogData.ts';
 
 const DEFAULT_PUBLIC_ORIGIN = 'https://www.spatiocore.com';
 const FALLBACK_LASTMOD = '2026-12-24';

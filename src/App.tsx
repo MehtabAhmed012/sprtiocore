@@ -33,10 +33,10 @@ const TermsOfService = lazy(() => import('./components/TermsOfService'));
 const Careers = lazy(() => import('./components/Careers'));
 const JobDetails = lazy(() => import('./components/JobDetails'));
 
-const NotFound = lazy(() => import('./components/ErrorPages').then((m) => ({ default: m.NotFound })));
-const Forbidden = lazy(() => import('./components/ErrorPages').then((m) => ({ default: m.Forbidden })));
-const NotImplemented = lazy(() => import('./components/ErrorPages').then((m) => ({ default: m.NotImplemented })));
-const ServerError = lazy(() => import('./components/ErrorPages').then((m) => ({ default: m.ServerError })));
+const NotFound = lazy(() => import('./components/StatusPages').then((m) => ({ default: m.NotFound })));
+const Forbidden = lazy(() => import('./components/StatusPages').then((m) => ({ default: m.Forbidden })));
+const NotImplemented = lazy(() => import('./components/StatusPages').then((m) => ({ default: m.NotImplemented })));
+const ServerError = lazy(() => import('./components/StatusPages').then((m) => ({ default: m.ServerError })));
 
 // Public Identity Portal Components
 const PortalHome = lazy(() => import('./components/portal/PortalHome'));
